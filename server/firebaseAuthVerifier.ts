@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { getUserRevokedBeforeEpoch } from './securityStore.ts';
 
 /**
@@ -23,6 +25,8 @@ interface VerifiedFirebasePayload {
   email?: string;
   emailVerified: boolean;
   name?: string;
+  picture?: string;
+  signInProvider?: string;
   authTime: number;
   issuedAt: number;
   expiresAt: number;
@@ -32,10 +36,30 @@ interface VerifiedFirebasePayload {
 
 let cachedKeys: Map<string, crypto.KeyObject> = new Map();
 let cacheExpiresAtMs = 0;
+let cachedFileProjectId: string | null | undefined;
+
+function readProjectIdFromAppletConfig(): string | null {
+  if (cachedFileProjectId !== undefined) return cachedFileProjectId;
+  try {
+    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) {
+      cachedFileProjectId = null;
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: unknown };
+    const id = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+    cachedFileProjectId = id.length >= 4 && id !== 'remixed-project-id' ? id : null;
+    return cachedFileProjectId;
+  } catch {
+    cachedFileProjectId = null;
+    return null;
+  }
+}
 
 export function getConfiguredFirebaseProjectId(): string | null {
   const id = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
-  return id.length >= 4 ? id : null;
+  if (id.length >= 4) return id;
+  return readProjectIdFromAppletConfig();
 }
 
 export function isFirebaseVerifierConfigured(): boolean {
@@ -179,6 +203,14 @@ export async function verifyFirebaseIdToken(
       email: typeof claims.email === 'string' ? claims.email : undefined,
       emailVerified: claims.email_verified === true,
       name: typeof claims.name === 'string' ? claims.name : undefined,
+      picture: typeof claims.picture === 'string' ? claims.picture : undefined,
+      signInProvider:
+        claims.firebase &&
+        typeof claims.firebase === 'object' &&
+        'sign_in_provider' in claims.firebase &&
+        typeof (claims.firebase as { sign_in_provider?: unknown }).sign_in_provider === 'string'
+          ? (claims.firebase as { sign_in_provider: string }).sign_in_provider
+          : undefined,
       authTime: Number.isFinite(authTime) ? authTime : iat,
       issuedAt: iat,
       expiresAt: exp,

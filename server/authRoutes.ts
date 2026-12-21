@@ -5,6 +5,7 @@ import {
   createBlockRecord,
   createServerSession,
   findAccountByEmail,
+  findAccountByFirebaseUid,
   findAccountById,
   getIpRiskScore,
   hashIpKey,
@@ -39,7 +40,11 @@ import {
   setSessionCookie,
   sleep,
 } from './securityMiddleware.ts';
-import { getConfiguredFirebaseProjectId, isFirebaseVerifierConfigured } from './firebaseAuthVerifier.ts';
+import {
+  getConfiguredFirebaseProjectId,
+  isFirebaseVerifierConfigured,
+  verifyFirebaseIdToken,
+} from './firebaseAuthVerifier.ts';
 import {
   getSupabaseStatus,
   logSecurityEventToSupabase,
@@ -240,6 +245,178 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       token: rawToken,
       sessionId: session.id,
       expiresAt: session.expiresAt,
+      user: sanitizePublicAccount(account),
+    });
+  });
+
+  // Server-verified Firebase Google Sign-In (RS256 JWKS verification + HttpOnly session issuance)
+  app.post('/api/auth/firebase', requireSafeOriginHeader, loginLimiter, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    if (!isFirebaseVerifierConfigured()) {
+      res.status(503).json({
+        error: 'La connexion Google via Firebase n’est pas encore configurée sur ce serveur.',
+      });
+      return;
+    }
+
+    const { idToken } = (req.body || {}) as { idToken?: unknown };
+    if (typeof idToken !== 'string' || idToken.trim().length < 50 || idToken.length > 4096) {
+      res.status(400).json({ error: 'Jeton d’authentification Google invalide.' });
+      return;
+    }
+
+    const verified = await verifyFirebaseIdToken(idToken.trim());
+    if (!verified.ok) {
+      const { score } = addRiskSignal(ip, 15, `firebase_auth_failed:${verified.reason}`);
+      recordSecurityEvent({
+        eventType: 'auth_token_invalid',
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: score,
+        decision: 'denied',
+        reason: `Connexion Google refusée : jeton Firebase rejeté (${verified.reason}).`,
+      });
+      res.status(401).json({ error: 'Vérification Google impossible ou session expirée.' });
+      return;
+    }
+
+    const fb = verified.payload;
+    const cleanEmail = (fb.email || '').trim().toLowerCase();
+    if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
+      res.status(400).json({ error: 'Aucune adresse e-mail valide n’a été fournie par Google.' });
+      return;
+    }
+    if (!fb.emailVerified) {
+      res.status(403).json({ error: 'Votre adresse e-mail Google doit être vérifiée.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    let account = findAccountByFirebaseUid(fb.uid);
+    let isNewAccount = false;
+
+    if (!account) {
+      const existingByEmail = findAccountByEmail(cleanEmail);
+      if (existingByEmail) {
+        // Safe account linking because Google/Firebase asserted email_verified === true;
+        // existing server role is preserved and NEVER escalated.
+        account = {
+          ...existingByEmail,
+          firebaseUid: fb.uid,
+          emailVerified: true,
+          updatedAt: now,
+          lastActiveAt: now,
+        };
+        upsertAccount(account);
+      } else {
+        isNewAccount = true;
+        const displayName = (fb.name || cleanEmail.split('@')[0] || 'Utilisateur').trim().slice(0, 80);
+        const rawHandle = displayName
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9]+/g, '.')
+          .replace(/^\.+|\.+$/g, '');
+        // CRITICAL: Role strictly hardcoded to 'client' server-side
+        account = {
+          id: `user_g_${crypto.createHash('sha256').update(fb.uid).digest('hex').slice(0, 12)}`,
+          firebaseUid: fb.uid,
+          name: displayName,
+          handle: `@${rawHandle || 'client'}`,
+          email: cleanEmail,
+          role: 'client',
+          status: 'active',
+          passwordHash: '', // External Google identity (cannot log in with empty local password)
+          emailVerified: true,
+          createdAt: now,
+          updatedAt: now,
+          lastActiveAt: now,
+        };
+        upsertAccount(account);
+      }
+    } else {
+      account = {
+        ...account,
+        emailVerified: true,
+        lastActiveAt: now,
+        updatedAt: now,
+      };
+      upsertAccount(account);
+    }
+
+    if (account.status !== 'active' || isEntityBlocked('user', account.id)) {
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userId: account.id,
+        userEmail: account.email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 40,
+        decision: 'denied',
+        reason: `Connexion Google refusée : compte ${account.status}.`,
+      });
+      res.status(403).json({
+        error:
+          account.suspensionReason ||
+          'Ce compte est temporairement restreint. Contactez l’administrateur.',
+      });
+      return;
+    }
+
+    void upsertProfileInSupabase({
+      firebase_uid: fb.uid,
+      email: account.email,
+      display_name: account.name,
+      role: account.role,
+      status: account.status,
+    });
+
+    const { rawToken, session, isNewDevice } = createServerSession({
+      userId: account.id,
+      role: account.role,
+      authProvider: 'firebase',
+      ip,
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+
+    const ev = recordSecurityEvent({
+      eventType: isNewAccount
+        ? 'auth_register_success'
+        : isNewDevice
+          ? 'auth_unusual_login'
+          : 'auth_login_success',
+      userId: account.id,
+      userEmail: account.email,
+      ip,
+      endpoint: req.path,
+      method: req.method,
+      riskScore: isNewDevice && !isNewAccount ? 18 : 5,
+      decision: 'allowed',
+      reason: isNewAccount
+        ? 'Inscription via Google (Firebase Auth vérifié serveur).'
+        : 'Connexion via Google (Firebase Auth vérifié serveur).',
+    });
+    void logSecurityEventToSupabase({
+      event_type: ev.eventType,
+      ip_masked: ev.ipMasked,
+      endpoint: ev.endpoint,
+      risk_score: ev.riskScore,
+      risk_level: ev.riskLevel,
+      decision: ev.decision,
+      reason: ev.reason,
+    });
+
+    syncSessionBestEffort(session);
+    setSessionCookie(req, res, rawToken, session.expiresAt);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      token: rawToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt,
+      isNewAccount,
+      picture: fb.picture,
       user: sanitizePublicAccount(account),
     });
   });

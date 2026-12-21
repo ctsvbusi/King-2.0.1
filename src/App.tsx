@@ -686,6 +686,7 @@ export default function App() {
           onClose={() => setAuthModalOpen(false)}
           contextMessage={authMessage}
           onLogin={store.login}
+          onGoogleLogin={store.googleLogin}
           onDemoLogin={store.demoLogin}
           onAdminClaim={store.claimAdmin}
           onRegister={store.register}

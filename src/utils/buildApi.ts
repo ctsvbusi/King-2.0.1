@@ -1002,6 +1002,33 @@ export async function serverDemoLogin(
   }
 }
 
+export async function serverFirebaseGoogleLogin(
+  idToken: string,
+): Promise<
+  { ok: true; data: ServerAuthResponse & { picture?: string; isNewAccount?: boolean } } | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/auth/firebase', {
+      method: 'POST',
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'same-origin',
+      body: JSON.stringify({ idToken }),
+    });
+    const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
+      picture?: string;
+      isNewAccount?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.user) {
+      return { ok: false, error: data.error || 'Connexion Google refusée par le serveur.' };
+    }
+    if (data.token) setApiAuthToken(data.token);
+    return { ok: true, data };
+  } catch {
+    return { ok: false, error: 'Serveur d’authentification inaccessible.' };
+  }
+}
+
 export async function serverAdminClaim(input: {
   name: string;
   email: string;

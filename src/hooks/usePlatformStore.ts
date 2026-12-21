@@ -32,12 +32,14 @@ import {
   serverChangePassword,
   serverCheckSession,
   serverDemoLogin,
+  serverFirebaseGoogleLogin,
   serverLogin,
   serverLogout,
   serverRegister,
   syncSharedProjectMetadata,
   unpublishBuildOnServer,
 } from '../utils/buildApi';
+import { signInWithGooglePopup, signOutFirebaseClient } from '../utils/firebaseClient';
 
 const STORAGE_KEY = 'king_yvan_platform_v2';
 const SESSION_KEY = 'king_yvan_session_user_id';
@@ -525,16 +527,19 @@ export function usePlatformStore() {
   );
 
   const applyServerAuthenticatedUser = useCallback(
-    (srvUser: {
-      id: string;
-      name: string;
-      handle?: string;
-      email: string;
-      role: UserRole;
-      status: string;
-      emailVerified: boolean;
-      createdAt?: string;
-    }): UserAccount => {
+    (
+      srvUser: {
+        id: string;
+        name: string;
+        handle?: string;
+        email: string;
+        role: UserRole;
+        status: string;
+        emailVerified: boolean;
+        createdAt?: string;
+      },
+      extra?: { avatarUrl?: string | null },
+    ): UserAccount => {
       const existing = db.users.find(
         (u) => u.id === srvUser.id || u.email.trim().toLowerCase() === srvUser.email.toLowerCase(),
       );
@@ -556,7 +561,7 @@ export function usePlatformStore() {
         website: existing?.website,
         avatarInitials: existing?.avatarInitials || initials,
         avatarColor: existing?.avatarColor || (srvUser.role === 'admin' ? '#15803D' : '#166534'),
-        avatarUrl: existing?.avatarUrl,
+        avatarUrl: existing?.avatarUrl || extra?.avatarUrl || undefined,
         role: srvUser.role,
         status: srvUser.status === 'active' ? 'active' : 'suspended',
         verified: srvUser.emailVerified,
@@ -611,8 +616,27 @@ export function usePlatformStore() {
     [applyServerAuthenticatedUser],
   );
 
+  const googleLogin = useCallback(async (): Promise<ActionResult<UserAccount>> => {
+    const popup = await signInWithGooglePopup();
+    if (!popup.ok) {
+      return { ok: false, error: popup.cancelled ? '' : popup.error };
+    }
+    const serverRes = await serverFirebaseGoogleLogin(popup.idToken);
+    if (!serverRes.ok) {
+      void signOutFirebaseClient();
+      return { ok: false, error: serverRes.error };
+    }
+    return {
+      ok: true,
+      data: applyServerAuthenticatedUser(serverRes.data.user, {
+        avatarUrl: serverRes.data.picture || popup.photoURL,
+      }),
+    };
+  }, [applyServerAuthenticatedUser]);
+
   const logout = useCallback(() => {
     void serverLogout();
+    void signOutFirebaseClient();
     if (currentUser) {
       const now = new Date().toISOString();
       const browserId = getOrCreateBrowserDeviceId();
@@ -1941,6 +1965,7 @@ export function usePlatformStore() {
     db,
     currentUser,
     login,
+    googleLogin,
     demoLogin,
     claimAdmin,
     register,
