@@ -24,6 +24,14 @@ import { NotificationsDrawer } from './components/client/NotificationsDrawer';
 import { ProfileView } from './components/client/ProfileView';
 import { InteractiveDemoModal } from './components/InteractiveDemoModal';
 import { ProjectDetailModal, type ProjectDetailTab } from './components/ProjectDetailModal';
+import {
+  ForbiddenState,
+  MaintenanceState,
+  ModuleErrorBoundary,
+  NotFoundState,
+  OfflineState,
+} from './components/states';
+import { useNetworkStatus } from './hooks/useNetworkStatus';
 import { usePlatformStore } from './hooks/usePlatformStore';
 import type {
   AdminTab,
@@ -33,12 +41,44 @@ import type {
   ProjectType,
 } from './types';
 
+const KNOWN_CLIENT_PATHS: Record<string, ClientTab> = {
+  '/': 'accueil',
+  '/accueil': 'accueil',
+  '/explorer': 'explorer',
+  '/projet': 'projet',
+  '/discussions': 'discussions',
+  '/profil': 'profil',
+};
+
+const MODULE_LABELS: Record<ClientTab, string> = {
+  accueil: 'Accueil',
+  explorer: 'Explorer',
+  projet: 'Projet',
+  discussions: 'Discussions',
+  profil: 'Profil',
+};
+
+function normalizePath(raw: string): string {
+  const cleaned = raw.replace(/\/+$/, '');
+  return cleaned === '' ? '/' : cleaned;
+}
+
 export default function App() {
   const store = usePlatformStore();
   const { db, currentUser } = store;
 
-  const [space, setSpace] = useState<'client' | 'admin'>('client');
-  const [clientTab, setClientTab] = useState<ClientTab>('accueil');
+  const [space, setSpace] = useState<'client' | 'admin'>(() =>
+    typeof window !== 'undefined' && normalizePath(window.location.pathname) === '/admin'
+      ? 'admin'
+      : 'client',
+  );
+  const [clientTab, setClientTab] = useState<ClientTab>(() => {
+    if (typeof window === 'undefined') return 'accueil';
+    return KNOWN_CLIENT_PATHS[normalizePath(window.location.pathname)] ?? 'accueil';
+  });
+  const [currentPath, setCurrentPath] = useState<string>(() =>
+    typeof window === 'undefined' ? '/' : normalizePath(window.location.pathname),
+  );
   const [adminTab, setAdminTab] = useState<AdminTab>('projects');
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -75,18 +115,47 @@ export default function App() {
     setToast(msg);
   }, []);
 
+  const handleReconnectResync = useCallback(() => {
+    void store.syncSharedProjectsFromServer();
+  }, [store.syncSharedProjectsFromServer]);
+
+  const network = useNetworkStatus(handleReconnectResync);
+
+  const navigateClientTab = useCallback((tab: ClientTab) => {
+    setSpace('client');
+    setClientTab(tab);
+    const nextPath = tab === 'accueil' ? '/' : `/${tab}`;
+    setCurrentPath(nextPath);
+    if (typeof window !== 'undefined' && normalizePath(window.location.pathname) !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+  }, []);
+
+  const goHome = useCallback(() => {
+    navigateClientTab('accueil');
+  }, [navigateClientTab]);
+
+  // Listen to browser back/forward navigation
+  useEffect(() => {
+    const onPopState = () => {
+      const p = normalizePath(window.location.pathname);
+      setCurrentPath(p);
+      if (p === '/admin') {
+        setSpace('admin');
+      } else if (KNOWN_CLIENT_PATHS[p]) {
+        setSpace('client');
+        setClientTab(KNOWN_CLIENT_PATHS[p]);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 2600);
     return () => clearTimeout(t);
   }, [toast]);
-
-  // Enforce strict admin access separation (PRD 6.3)
-  useEffect(() => {
-    if (space === 'admin' && (!currentUser || currentUser.role !== 'admin')) {
-      setSpace('client');
-    }
-  }, [space, currentUser]);
 
   // Sync dynamic accent CSS variable from settings
   useEffect(() => {
@@ -225,10 +294,69 @@ export default function App() {
     { id: 'profil', label: 'Profil' },
   ];
 
+  const isKnownClientRoute = Boolean(KNOWN_CLIENT_PATHS[currentPath]);
+  const isAdminRoute = space === 'admin' || currentPath === '/admin';
+  const showTechnicalId = Boolean(import.meta.env.DEV || currentUser?.role === 'admin');
+
+  // Explicit 403 Forbidden page if a non-admin visits /admin directly
+  if (isAdminRoute && (!currentUser || currentUser.role !== 'admin')) {
+    return (
+      <>
+        <ForbiddenState
+          title="Espace administrateur protégé"
+          description="Vous devez être connecté avec un compte administrateur vérifié pour accéder à cette section."
+          onGoHome={goHome}
+          onLogin={() => openAuth('Connectez-vous avec un compte administrateur.')}
+        />
+        {authModalOpen && (
+          <ModuleErrorBoundary
+            moduleName="Authentification"
+            showTechnicalId={showTechnicalId}
+            onBack={() => setAuthModalOpen(false)}
+          >
+            <AuthScreen
+              onClose={() => setAuthModalOpen(false)}
+              contextMessage={authMessage}
+              onLogin={store.login}
+              onGoogleLogin={store.googleLogin}
+              onDemoLogin={store.demoLogin}
+              onAdminClaim={store.claimAdmin}
+              onResendVerification={store.resendVerification}
+              onSuccess={(user) => {
+                setAuthModalOpen(false);
+                setAuthMessage(undefined);
+                if (user.role === 'admin') {
+                  setSpace('admin');
+                  setAdminTab('projects');
+                  showToast(`Bienvenue, ${user.name} (Espace administrateur).`);
+                } else {
+                  showToast('Ce compte ne dispose pas des droits administrateur.');
+                }
+              }}
+            />
+          </ModuleErrorBoundary>
+        )}
+        <Toast toast={toast} />
+      </>
+    );
+  }
+
+  // Explicit 404 Not Found page for unknown routes
+  if (!isAdminRoute && !isKnownClientRoute) {
+    return <NotFoundState path={currentPath} onGoHome={goHome} />;
+  }
+
   // Admin Space
   if (space === 'admin' && currentUser?.role === 'admin') {
     return (
       <>
+        {!network.isOnline && (
+          <OfflineState
+            variant="banner"
+            checking={network.checking}
+            onRetry={() => void network.checkConnection()}
+          />
+        )}
         <AdminLayout
           activeTab={adminTab}
           currentUser={currentUser}
@@ -241,16 +369,21 @@ export default function App() {
             setAdminTab(t);
           }}
           onBackToClient={() => {
-            setSpace('client');
-            setClientTab('profil');
+            navigateClientTab('profil');
           }}
           onLogout={() => {
             store.logout();
-            setSpace('client');
-            setClientTab('accueil');
+            navigateClientTab('accueil');
             showToast('Déconnecté.');
           }}
         >
+          <ModuleErrorBoundary
+            key={`admin_${adminTab}`}
+            moduleName={`Administration — ${adminTab}`}
+            showTechnicalId={true}
+            onBack={() => setAdminTab('projects')}
+            backLabel="Retour aux projets"
+          >
           {adminTab === 'dashboard' && (
             <AdminDashboard
               users={db.users}
@@ -480,14 +613,48 @@ export default function App() {
               onToast={showToast}
             />
           )}
+          </ModuleErrorBoundary>
         </AdminLayout>
 
-        <InteractiveDemoModal
-          project={demoProject}
-          onClose={() => setDemoProject(null)}
-          onRequestSimilar={handleRequestSimilar}
-        />
+        <ModuleErrorBoundary
+          moduleName="Démonstration interactive"
+          showTechnicalId={true}
+          compact
+          onBack={() => setDemoProject(null)}
+        >
+          <InteractiveDemoModal
+            project={demoProject}
+            onClose={() => setDemoProject(null)}
+            onRequestSimilar={handleRequestSimilar}
+          />
+        </ModuleErrorBoundary>
 
+        <Toast toast={toast} />
+      </>
+    );
+  }
+
+  // Global full-screen maintenance page for clients (admins remain unaffected)
+  if (db.settings.maintenanceEnabled) {
+    return (
+      <>
+        {!network.isOnline && (
+          <OfflineState
+            variant="banner"
+            checking={network.checking}
+            onRetry={() => void network.checkConnection()}
+          />
+        )}
+        <MaintenanceState
+          fullScreen
+          message={
+            db.settings.maintenanceMessage ||
+            db.settings.maintenanceNotice ||
+            'Une opération de maintenance est actuellement en cours.'
+          }
+          etaText={db.settings.maintenanceEta || undefined}
+          onRetry={() => void network.checkConnection()}
+        />
         <Toast toast={toast} />
       </>
     );
@@ -495,6 +662,7 @@ export default function App() {
 
   // Client Space
   const isFullFeed = clientTab === 'accueil';
+  const isCurrentModuleUnderMaintenance = Boolean(db.settings.maintenanceModules?.[clientTab]);
 
   return (
     <div
@@ -502,20 +670,37 @@ export default function App() {
         isFullFeed ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'
       }`}
     >
-      {/* Optional maintenance notice when enabled in admin settings */}
-      {db.settings.maintenanceEnabled && (
-        <div
-          className="relative z-40 px-4 py-2 bg-[#2B2210] border-b border-[#4B3A18] text-center text-xs text-[#FDE68A] shrink-0"
-          role="status"
-        >
-          {db.settings.maintenanceMessage ||
-            db.settings.maintenanceNotice ||
-            'Une opération de maintenance est actuellement en cours.'}
-        </div>
+      {/* Non-blocking offline banner preserving local drafts */}
+      {!network.isOnline && (
+        <OfflineState
+          variant="banner"
+          checking={network.checking}
+          onRetry={() => void network.checkConnection()}
+        />
       )}
 
-      {/* Main Client Content */}
+      {/* Main Client Content — each module isolated in its own Error Boundary & maintenance guard */}
       <main className={`flex-1 ${isFullFeed ? 'min-h-0 pb-16 overflow-hidden' : ''}`}>
+        {isCurrentModuleUnderMaintenance ? (
+          <MaintenanceState
+            moduleLabel={MODULE_LABELS[clientTab]}
+            message={
+              db.settings.maintenanceMessage ||
+              db.settings.maintenanceNotice ||
+              'Cette section est temporairement en maintenance. Les autres onglets restent accessibles.'
+            }
+            etaText={db.settings.maintenanceEta || undefined}
+            onRetry={() => void network.checkConnection()}
+            onBack={clientTab !== 'accueil' ? goHome : undefined}
+          />
+        ) : (
+        <ModuleErrorBoundary
+          key={`client_${clientTab}`}
+          moduleName={MODULE_LABELS[clientTab]}
+          showTechnicalId={showTechnicalId}
+          onBack={clientTab !== 'accueil' ? goHome : undefined}
+          backLabel="Retour à l’accueil"
+        >
         {clientTab === 'accueil' && (
           <HomeFeedView
             projects={db.projects}
@@ -598,8 +783,15 @@ export default function App() {
               setClientTab('accueil');
               showToast('Vous êtes déconnecté.');
             }}
+            onRevokeAllSessions={async () => {
+              const res = await store.revokeAllMySessions();
+              if (res.ok) setClientTab('accueil');
+              return res;
+            }}
             onNotifyToast={showToast}
           />
+        )}
+        </ModuleErrorBoundary>
         )}
       </main>
 
@@ -615,7 +807,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setClientTab(item.id)}
+                onClick={() => navigateClientTab(item.id)}
                 aria-current={active ? 'page' : undefined}
                 className="group relative flex flex-col items-center justify-center gap-1 min-h-[48px] rounded-xl transition-transform duration-150 active:scale-95 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#22E564]/60"
               >
@@ -651,57 +843,83 @@ export default function App() {
         </div>
       </nav>
 
-      {/* Overlays */}
-      <ProjectDetailModal
-        key={detailState.project ? `${detailState.project.id}_${detailState.tab}` : 'closed'}
-        project={detailState.project}
-        initialTab={detailState.tab}
-        currentUser={currentUser}
-        liked={detailState.project ? store.isProjectLiked(detailState.project.id) : false}
-        likesCount={detailState.project ? store.getProjectLikesCount(detailState.project) : 0}
-        onClose={() => setDetailState({ project: null, tab: 'description' })}
-        onToggleLike={handleToggleLike}
-        onOpenDemo={handleOpenClientDemo}
-        onRequestSimilar={handleRequestSimilar}
-        onOpenProfile={() => setClientTab('profil')}
-      />
+      {/* Overlays — each isolated in its own Error Boundary */}
+      <ModuleErrorBoundary
+        moduleName="Détail du projet"
+        showTechnicalId={showTechnicalId}
+        silentFallback={null}
+      >
+        <ProjectDetailModal
+          key={detailState.project ? `${detailState.project.id}_${detailState.tab}` : 'closed'}
+          project={detailState.project}
+          initialTab={detailState.tab}
+          currentUser={currentUser}
+          liked={detailState.project ? store.isProjectLiked(detailState.project.id) : false}
+          likesCount={detailState.project ? store.getProjectLikesCount(detailState.project) : 0}
+          onClose={() => setDetailState({ project: null, tab: 'description' })}
+          onToggleLike={handleToggleLike}
+          onOpenDemo={handleOpenClientDemo}
+          onRequestSimilar={handleRequestSimilar}
+          onOpenProfile={() => navigateClientTab('profil')}
+        />
+      </ModuleErrorBoundary>
 
-      <InteractiveDemoModal
-        project={demoProject}
-        onClose={() => setDemoProject(null)}
-        onRequestSimilar={handleRequestSimilar}
-      />
+      <ModuleErrorBoundary
+        moduleName="Démonstration interactive"
+        showTechnicalId={showTechnicalId}
+        silentFallback={null}
+      >
+        <InteractiveDemoModal
+          project={demoProject}
+          onClose={() => setDemoProject(null)}
+          onRequestSimilar={handleRequestSimilar}
+        />
+      </ModuleErrorBoundary>
 
-      <NotificationsDrawer
-        open={notifDrawerOpen}
-        notifications={clientNotifications}
-        onClose={() => setNotifDrawerOpen(false)}
-        onMarkRead={store.markNotificationRead}
-        onMarkAllRead={store.markAllNotificationsRead}
-        onNavigate={handleClientNotifNavigate}
-      />
+      <ModuleErrorBoundary
+        moduleName="Notifications"
+        showTechnicalId={showTechnicalId}
+        silentFallback={null}
+      >
+        <NotificationsDrawer
+          open={notifDrawerOpen}
+          notifications={clientNotifications}
+          onClose={() => setNotifDrawerOpen(false)}
+          onMarkRead={store.markNotificationRead}
+          onMarkAllRead={store.markAllNotificationsRead}
+          onNavigate={handleClientNotifNavigate}
+        />
+      </ModuleErrorBoundary>
 
       {authModalOpen && (
-        <AuthScreen
-          onClose={() => setAuthModalOpen(false)}
-          contextMessage={authMessage}
-          onLogin={store.login}
-          onGoogleLogin={store.googleLogin}
-          onDemoLogin={store.demoLogin}
-          onAdminClaim={store.claimAdmin}
-          onRegister={store.register}
-          onSuccess={(user) => {
-            setAuthModalOpen(false);
-            setAuthMessage(undefined);
-            if (user.role === 'admin') {
-              setSpace('admin');
-              setAdminTab('projects');
-              showToast(`Bienvenue, ${user.name} (Espace administrateur).`);
-            } else {
-              showToast(`Bienvenue, ${user.name} !`);
-            }
-          }}
-        />
+        <ModuleErrorBoundary
+          moduleName="Authentification"
+          showTechnicalId={showTechnicalId}
+          onBack={() => setAuthModalOpen(false)}
+        >
+          <AuthScreen
+            onClose={() => setAuthModalOpen(false)}
+            contextMessage={authMessage}
+            onLogin={store.login}
+            onGoogleLogin={store.googleLogin}
+            onDemoLogin={store.demoLogin}
+            onAdminClaim={store.claimAdmin}
+            onResendVerification={store.resendVerification}
+            onSuccess={(user) => {
+              setAuthModalOpen(false);
+              setAuthMessage(undefined);
+              if (user.role === 'admin') {
+                setSpace('admin');
+                setCurrentPath('/admin');
+                if (typeof window !== 'undefined') window.history.pushState({}, '', '/admin');
+                setAdminTab('projects');
+                showToast(`Bienvenue, ${user.name} (Espace administrateur).`);
+              } else {
+                showToast(`Bienvenue, ${user.name} !`);
+              }
+            }}
+          />
+        </ModuleErrorBoundary>
       )}
 
       <Toast toast={toast} />

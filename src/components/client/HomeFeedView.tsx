@@ -23,6 +23,7 @@ import {
 } from '../../utils/previewStorage';
 import type { ProjectDetailTab } from '../ProjectDetailModal';
 import { SandboxedPreviewFrame } from '../SandboxedPreviewFrame';
+import { EmptyState } from '../states';
 
 const PREVIEW_URL_RE = /^\/previews\/[a-zA-Z0-9_-]{3,80}(?:\/|$|\?)/;
 
@@ -316,6 +317,7 @@ export function HomeFeedView({
   onToggleLike,
   onOpenDetail,
   onOpenDemo,
+  onGoExplore,
   onGoNewProject,
 }: HomeFeedViewProps) {
   const publishedApps = projects.filter(
@@ -490,16 +492,15 @@ export function HomeFeedView({
 
       {/* Empty State */}
       {filtered.length === 0 ? (
-        <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center pt-12">
-          <p className="text-base font-medium text-white">
-            Aucun projet publié dans cette catégorie.
-          </p>
-          <button
-            onClick={onGoNewProject}
-            className="mt-4 px-5 py-2.5 rounded-xl bg-[#20D65A] text-[#080A09] text-sm font-semibold"
-          >
-            Proposer un projet
-          </button>
+        <div className="w-full h-full flex items-center justify-center px-6 pt-12">
+          <EmptyState
+            title="Aucun projet publié dans cette catégorie"
+            description="Dès qu’un projet réel sera publié, il apparaîtra ici avec son aperçu interactif."
+            actionLabel="Proposer un projet"
+            onAction={onGoNewProject}
+            secondaryActionLabel="Explorer"
+            onSecondaryAction={onGoExplore}
+          />
         </div>
       ) : (
         <>

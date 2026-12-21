@@ -4,6 +4,7 @@ import type { ProjectItem } from '../../types';
 import { EXPLORE_CATEGORIES, formatCompactNumber } from '../../utils/formatters';
 import { ProjectCardPoster } from '../ProjectCardPoster';
 import type { ProjectDetailTab } from '../ProjectDetailModal';
+import { EmptyState } from '../states';
 
 interface ExploreViewProps {
   projects: ProjectItem[];
@@ -140,22 +141,25 @@ export function ExploreView({
 
       {/* Grid — 2 columns on mobile (exact mockup #1), 3–4 columns on desktop */}
       {results.length === 0 ? (
-        <div className="rounded-2xl bg-[#141816] border border-[#222925] p-12 text-center space-y-3">
-          <p className="font-display font-semibold text-white">Aucun projet trouvé</p>
-          <p className="text-sm text-[#9BA59F]">
-            Essayez d’élargir votre recherche ou de réinitialiser les filtres.
-          </p>
-          <button
-            onClick={() => {
-              setSearchQuery('');
-              setActiveCategory('Tout');
-              setOnlyWithDemo(false);
-            }}
-            className="px-4 py-2 rounded-xl bg-[#1C2420] border border-[#2E3A33] text-xs font-medium text-white hover:border-[#20D65A]"
-          >
-            Réinitialiser les filtres
-          </button>
-        </div>
+        <EmptyState
+          title="Aucun projet trouvé"
+          description={
+            projects.filter((p) => p.isPublished && !p.archived).length === 0
+              ? 'Aucun projet n’est encore publié. Les projets ajoutés par l’administration apparaîtront ici.'
+              : 'Essayez d’élargir votre recherche ou de réinitialiser les filtres.'
+          }
+          icon={<Search className="w-6 h-6" />}
+          actionLabel={
+            searchQuery || activeCategory !== 'Tout' || onlyWithDemo
+              ? 'Réinitialiser les filtres'
+              : undefined
+          }
+          onAction={() => {
+            setSearchQuery('');
+            setActiveCategory('Tout');
+            setOnlyWithDemo(false);
+          }}
+        />
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3.5 sm:gap-5">
           {results.map((project) => {

@@ -1005,7 +1005,8 @@ export async function serverDemoLogin(
 export async function serverFirebaseGoogleLogin(
   idToken: string,
 ): Promise<
-  { ok: true; data: ServerAuthResponse & { picture?: string; isNewAccount?: boolean } } | { ok: false; error: string }
+  | { ok: true; data: ServerAuthResponse & { picture?: string; isNewAccount?: boolean } }
+  | { ok: false; code?: string; error: string }
 > {
   try {
     const res = await fetch('/api/auth/firebase', {
@@ -1017,10 +1018,15 @@ export async function serverFirebaseGoogleLogin(
     const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
       picture?: string;
       isNewAccount?: boolean;
+      code?: string;
       error?: string;
     };
     if (!res.ok || !data.user) {
-      return { ok: false, error: data.error || 'Connexion Google refusée par le serveur.' };
+      return {
+        ok: false,
+        code: data.code,
+        error: data.error || 'Connexion Google refusée par le serveur.',
+      };
     }
     if (data.token) setApiAuthToken(data.token);
     return { ok: true, data };
@@ -1092,7 +1098,9 @@ export async function verifyFormSubmissionGuard(input: {
 export async function serverLogin(
   email: string,
   password: string,
-): Promise<{ ok: true; data: ServerAuthResponse } | { ok: false; error: string }> {
+): Promise<
+  { ok: true; data: ServerAuthResponse } | { ok: false; code?: string; error: string }
+> {
   try {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
@@ -1100,9 +1108,16 @@ export async function serverLogin(
       credentials: 'same-origin',
       body: JSON.stringify({ email, password }),
     });
-    const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & { error?: string };
+    const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
+      code?: string;
+      error?: string;
+    };
     if (!res.ok || !data.user) {
-      return { ok: false, error: data.error || 'Adresse e-mail ou mot de passe incorrect.' };
+      return {
+        ok: false,
+        code: data.code,
+        error: data.error || 'Adresse e-mail ou mot de passe incorrect.',
+      };
     }
     if (data.token) setApiAuthToken(data.token);
     return { ok: true, data };
@@ -1111,28 +1126,53 @@ export async function serverLogin(
   }
 }
 
-export async function serverRegister(input: {
-  name: string;
+export async function serverCheckVerificationResendGuard(input: {
   email: string;
-  password: string;
   website_url_hp?: string;
   challengeToken?: string | null;
-}): Promise<{ ok: true; data: ServerAuthResponse } | { ok: false; error: string }> {
+}): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
-    const res = await fetch('/api/auth/register', {
+    const res = await fetch('/api/auth/verification-resend-check', {
       method: 'POST',
       headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'same-origin',
       body: JSON.stringify(input),
     });
-    const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & { error?: string };
-    if (!res.ok || !data.user) {
-      return { ok: false, error: data.error || 'Inscription impossible.' };
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, error: data.error || 'Limite de renvoi atteinte.' };
     }
-    if (data.token) setApiAuthToken(data.token);
-    return { ok: true, data };
+    return { ok: true, message: data.message };
   } catch {
-    return { ok: false, error: 'Serveur d’authentification inaccessible.' };
+    return { ok: true };
+  }
+}
+
+export async function serverRevokeAllMySessions(): Promise<
+  { ok: true; revokedCount: number } | { ok: false; error: string }
+> {
+  try {
+    const res = await fetch('/api/auth/revoke-all', {
+      method: 'POST',
+      headers: getApiAuthHeaders(),
+      credentials: 'same-origin',
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      revokedCount?: number;
+      error?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, error: data.error || 'Révocation des sessions impossible.' };
+    }
+    setApiAuthToken(null);
+    return { ok: true, revokedCount: data.revokedCount ?? 0 };
+  } catch {
+    return { ok: false, error: 'Serveur inaccessible.' };
   }
 }
 

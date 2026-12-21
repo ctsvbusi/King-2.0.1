@@ -158,8 +158,8 @@ async function main() {
     let clientAId = '';
     let adminToken = '';
 
-    // T01: Register + Login + Role tampering ignored + HttpOnly cookie set
-    await runCase('T01', 'Inscription, connexion, HttpOnly cookie et blocage élévation de rôle', async () => {
+    // T01: Register + Role tampering ignored + NO session/cookie issued before email verification
+    await runCase('T01', 'Inscription sans session avant vérification e-mail et blocage rôle admin', async () => {
       const res = await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -172,15 +172,68 @@ async function main() {
       });
       assert.equal(res.status, 201, `Attendu 201, reçu ${res.status}`);
       const setCookieRaw = res.headers.get('set-cookie') || '';
+      assert.equal(setCookieRaw.includes(SESSION_COOKIE_NAME), false, 'Aucun cookie de session ne doit être émis avant vérification');
+      const data = (await res.json()) as {
+        ok: boolean;
+        requiresEmailVerification?: boolean;
+        token?: string;
+        user: { id: string; role: string; emailVerified: boolean };
+      };
+      assert.equal(data.requiresEmailVerification, true);
+      assert.equal(data.token, undefined, 'Aucun jeton ne doit être émis avant vérification e-mail');
+      assert.equal(data.user.role, 'client', 'Le rôle doit rester forcé à client');
+      assert.equal(data.user.emailVerified, false);
+      clientAId = data.user.id;
+      return 'role: "admin" ignoré ; aucune session ni cookie émis avant vérification';
+    });
+
+    // T01b: Login blocked BEFORE email verification (HTTP 403 EMAIL_NOT_VERIFIED)
+    await runCase('T01b', 'Connexion bloquée tant que l’e-mail n’est pas vérifié', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'clienta@djassa.test',
+          password: 'StrongPassword123!',
+        }),
+      });
+      assert.equal(res.status, 403, `Attendu 403 EMAIL_NOT_VERIFIED, reçu ${res.status}`);
+      const setCookieRaw = res.headers.get('set-cookie') || '';
+      assert.equal(setCookieRaw.includes(SESSION_COOKIE_NAME), false);
+      const data = (await res.json()) as { code?: string; token?: string };
+      assert.equal(data.code, 'EMAIL_NOT_VERIFIED');
+      assert.equal(data.token, undefined);
+      return 'Accès refusé (403 EMAIL_NOT_VERIFIED) sans session ni cookie';
+    });
+
+    // T01c: Once verified, login issues HttpOnly cookie and bearer token
+    await runCase('T01c', 'Connexion autorisée après vérification e-mail (HttpOnly cookie)', async () => {
+      const storeJson = JSON.parse(fs.readFileSync(securityStorePath, 'utf8')) as {
+        accounts: Array<{ id: string; emailVerified: boolean }>;
+      };
+      const target = storeJson.accounts.find((a) => a.id === clientAId);
+      assert.ok(target, 'Compte clienta introuvable dans le store de test');
+      target.emailVerified = true;
+      fs.writeFileSync(securityStorePath, JSON.stringify(storeJson), { mode: 0o600 });
+      resetSecurityStoreCacheForTests();
+
+      const res = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'clienta@djassa.test',
+          password: 'StrongPassword123!',
+        }),
+      });
+      assert.equal(res.status, 200, `Attendu 200 après vérification, reçu ${res.status}`);
+      const setCookieRaw = res.headers.get('set-cookie') || '';
       assert.ok(setCookieRaw.includes('HttpOnly'), 'Le cookie de session doit être HttpOnly');
       const cookiePair = extractCookiePair(res, SESSION_COOKIE_NAME);
       assert.ok(cookiePair, `Cookie ${SESSION_COOKIE_NAME} manquant`);
       const data = (await res.json()) as { token: string; user: { id: string; role: string } };
-      assert.equal(data.user.role, 'client', 'Le rôle doit rester forcé à client');
       clientAToken = data.token;
       clientACookie = cookiePair;
-      clientAId = data.user.id;
-      return 'role: "admin" ignoré ; session HttpOnly émise';
+      return 'Cookie HttpOnly + jeton serveur émis uniquement après vérification';
     });
 
     // T02: Session restoration after page refresh (HttpOnly cookie -> GET /api/auth/me) + token rotation
@@ -227,6 +280,48 @@ async function main() {
       });
       assert.equal(badOriginRes.status, 403);
       return 'Requête inter-sites sans Origin autorisé refusée (403)';
+    });
+
+    // T03b: Resend verification email anti-enumeration & rate limit
+    await runCase('T03b', 'Limitation et anti-énumération du renvoi d’e-mail de vérification', async () => {
+      let lastStatus = 0;
+      let hit429 = false;
+      for (let i = 0; i < 6; i += 1) {
+        const r = await fetch(`${baseUrl}/api/auth/verification-resend-check`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'inconnu@djassa.test' }),
+        });
+        lastStatus = r.status;
+        if (i === 0) {
+          assert.equal(r.status, 200);
+        }
+        if (r.status === 429) {
+          hit429 = true;
+          break;
+        }
+      }
+      resetRateLimitsForTests();
+      assert.ok(hit429, `Attendu HTTP 429 après renvois répétés, dernier statut ${lastStatus}`);
+      return 'Réponse générique anti-énumération puis HTTP 429 après rafale';
+    });
+
+    // T03c: /api/auth/firebase rejects malformed and forged ID tokens
+    await runCase('T03c', 'Rejet des jetons Firebase invalides sur /api/auth/firebase', async () => {
+      const shortRes = await fetch(`${baseUrl}/api/auth/firebase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: 'bad' }),
+      });
+      assert.ok(shortRes.status === 400 || shortRes.status === 503, `Attendu 400/503, reçu ${shortRes.status}`);
+      const fakeJwt = `${'a'.repeat(40)}.${'b'.repeat(40)}.${'c'.repeat(40)}`;
+      const fakeRes = await fetch(`${baseUrl}/api/auth/firebase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: fakeJwt }),
+      });
+      assert.ok(fakeRes.status === 401 || fakeRes.status === 503, `Attendu 401/503, reçu ${fakeRes.status}`);
+      return `Rejet strict des jetons invalides (court: ${shortRes.status}, falsifié: ${fakeRes.status})`;
     });
 
     // T04: Isolation user A vs user B

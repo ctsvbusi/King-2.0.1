@@ -62,6 +62,7 @@ interface ProfileViewProps {
   ) => ActionResult;
   onGoNewProject: () => void;
   onLogout: () => void;
+  onRevokeAllSessions?: () => Promise<ActionResult<{ revokedCount: number }>>;
   onNotifyToast: (msg: string) => void;
 }
 
@@ -82,6 +83,7 @@ export function ProfileView({
   onValidateProject,
   onGoNewProject,
   onLogout,
+  onRevokeAllSessions,
   onNotifyToast,
 }: ProfileViewProps) {
   const [tab, setTab] = useState<'projets' | 'likes'>('projets');
@@ -617,7 +619,7 @@ export function ProfileView({
                       type="password"
                       value={newPwd}
                       onChange={(e) => setNewPwd(e.target.value)}
-                      placeholder="Nouveau mot de passe (6 caractères min.)"
+                      placeholder="Nouveau mot de passe (8 caractères min.)"
                       className="w-full rounded-xl bg-[#0B0E0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white placeholder:text-[#6E7872] focus:border-[#20D65A] outline-none"
                     />
                     <input
@@ -663,6 +665,31 @@ export function ProfileView({
             Connexion et accès
           </h2>
           <div className="rounded-2xl bg-[#121614] border border-[#222925] divide-y divide-[#1E2521] overflow-hidden">
+            {onRevokeAllSessions && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await onRevokeAllSessions();
+                  if (!res.ok) {
+                    onNotifyToast(res.error || 'Impossible de révoquer les sessions.');
+                    return;
+                  }
+                  const count = res.data?.revokedCount ?? 0;
+                  onNotifyToast(
+                    count > 0
+                      ? `${count} session(s) révoquée(s) sur tous vos appareils.`
+                      : 'Toutes vos sessions ont été révoquées.',
+                  );
+                }}
+                className="w-full flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 text-left text-sm text-[#FCD34D] hover:bg-[#231F12] transition-colors"
+              >
+                <span className="inline-flex items-center gap-2.5 font-medium">
+                  <Lock className="w-4 h-4" />
+                  Déconnecter tous mes appareils
+                </span>
+                <ChevronRight className="w-4 h-4 text-[#FCD34D]/70" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}

@@ -304,6 +304,8 @@ export interface PlatformSettings {
   maintenanceNotice: string;
   maintenanceEnabled?: boolean;
   maintenanceMessage?: string;
+  maintenanceEta?: string;
+  maintenanceModules?: Partial<Record<ClientTab, boolean>>;
   accentColor?: string;
   notificationPrefs?: NotificationPreferences;
 }

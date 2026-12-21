@@ -185,6 +185,41 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     maxRequests: 20,
     riskPointsOnHit: 15,
   });
+  const resendVerifyLimiter = createRateLimiter({
+    name: 'auth-resend-verify',
+    windowMs: 15 * 60_000,
+    maxRequests: 5,
+    riskPointsOnHit: 20,
+  });
+
+  // Per-account hashed sliding window throttle (protects targeted accounts across rotating IPs)
+  const accountThrottleBuckets = new Map<string, { count: number; resetAt: number }>();
+  function checkAccountThrottle(
+    scope: 'login' | 'reset' | 'verify_resend',
+    email: string,
+    maxAttempts: number,
+    windowMs: number,
+  ): { allowed: boolean; retryAfterSec: number; count: number } {
+    const key = `${scope}:${crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex').slice(0, 24)}`;
+    const now = Date.now();
+    const cur = accountThrottleBuckets.get(key);
+    if (!cur || cur.resetAt <= now) {
+      accountThrottleBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      if (accountThrottleBuckets.size > 5000) {
+        for (const [k, v] of accountThrottleBuckets.entries()) {
+          if (v.resetAt <= now) accountThrottleBuckets.delete(k);
+        }
+      }
+      return { allowed: true, retryAfterSec: 0, count: 1 };
+    }
+    cur.count += 1;
+    const retryAfterSec = Math.max(1, Math.ceil((cur.resetAt - now) / 1000));
+    return { allowed: cur.count <= maxAttempts, retryAfterSec, count: cur.count };
+  }
+  function clearAccountThrottle(scope: 'login', email: string): void {
+    const key = `${scope}:${crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex').slice(0, 24)}`;
+    accountThrottleBuckets.delete(key);
+  }
 
   // Public signed form challenge token for honeypot + human timing verification
   app.get('/api/security/challenge', (_req: Request, res: Response) => {
@@ -288,7 +323,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
     if (!fb.emailVerified) {
-      res.status(403).json({ error: 'Votre adresse e-mail Google doit être vérifiée.' });
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userEmail: cleanEmail,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 15,
+        decision: 'denied',
+        reason: 'Connexion Firebase refusée : adresse e-mail non vérifiée.',
+      });
+      res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        error: 'Veuillez confirmer votre adresse e-mail via le lien reçu avant de vous connecter.',
+      });
       return;
     }
 
@@ -499,6 +547,15 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
+    const acctLimit = checkAccountThrottle('login', cleanEmail, 10, 15 * 60_000);
+    if (!acctLimit.allowed) {
+      res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+      res.status(429).json({
+        error: 'Trop de tentatives pour ce compte. Patientez quelques minutes avant de réessayer.',
+      });
+      return;
+    }
+
     const account = findAccountByEmail(cleanEmail);
     const valid = account ? verifyPassword(cleanPass, account.passwordHash) : false;
 
@@ -541,6 +598,26 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
+    if (!account.emailVerified) {
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userId: account.id,
+        userEmail: account.email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 15,
+        decision: 'denied',
+        reason: 'Connexion refusée : adresse e-mail non vérifiée.',
+      });
+      res.status(403).json({
+        code: 'EMAIL_NOT_VERIFIED',
+        error:
+          'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
+      });
+      return;
+    }
+
     if (account.status !== 'active' || isEntityBlocked('user', account.id)) {
       recordSecurityEvent({
         eventType: 'access_denied',
@@ -561,6 +638,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
+    clearAccountThrottle('login', cleanEmail);
     const ua = String(req.headers['user-agent'] || '');
     const { rawToken, session, isNewDevice } = createServerSession({
       userId: account.id,
@@ -679,14 +757,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       status: 'active',
     });
 
-    const { rawToken, session } = createServerSession({
-      userId: account.id,
-      role: 'client',
-      authProvider: 'local',
-      ip,
-      userAgent: String(req.headers['user-agent'] || ''),
-    });
-
+    // SECURITY: Do NOT issue any session token or HttpOnly cookie before email verification!
     recordSecurityEvent({
       eventType: 'auth_register_success',
       userId: account.id,
@@ -696,20 +767,67 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       method: req.method,
       riskScore: 5,
       decision: 'allowed',
-      reason: 'Nouveau compte client créé avec rôle serveur forcé.',
+      reason: 'Compte créé en attente de vérification e-mail (aucune session émise).',
     });
 
-    syncSessionBestEffort(session);
-    setSessionCookie(req, res, rawToken, session.expiresAt);
+    res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
-      token: rawToken,
-      sessionId: session.id,
-      expiresAt: session.expiresAt,
+      ok: true,
+      requiresEmailVerification: true,
+      message:
+        'Compte créé. Vérifiez votre adresse e-mail via le lien de confirmation avant de vous connecter.',
       user: sanitizePublicAccount(account),
     });
   });
 
-  // Password reset request (anti-enumeration + honeypot + rate limit)
+  // Rate-limit & anti-bot guard for resending verification emails (anti-enumeration)
+  app.post('/api/auth/verification-resend-check', requireSafeOriginHeader, resendVerifyLimiter, async (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const botCheck = evaluateFormBotRisk({
+      req,
+      formName: 'verify_resend',
+      honeypotValue: body.website_url_hp,
+      challengeToken: body.challengeToken,
+      email,
+      requireChallenge: false,
+    });
+    if (botCheck.delayMs > 0) await sleep(botCheck.delayMs);
+    if (!botCheck.allowed) {
+      res.status(botCheck.decision === 'temp_blocked' ? 429 : 400).json({ error: botCheck.reason });
+      return;
+    }
+    if (!EMAIL_RE.test(email)) {
+      res.status(400).json({ error: 'Veuillez saisir une adresse e-mail valide.' });
+      return;
+    }
+    const acctLimit = checkAccountThrottle('verify_resend', email, 3, 15 * 60_000);
+    if (!acctLimit.allowed) {
+      res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+      res.status(429).json({
+        error: 'Limite de renvoi atteinte. Patientez quelques minutes avant de demander un nouvel e-mail.',
+      });
+      return;
+    }
+    recordSecurityEvent({
+      eventType: 'auth_login_success',
+      userEmail: email,
+      ip: getClientIp(req),
+      endpoint: req.path,
+      method: req.method,
+      riskScore: 5,
+      decision: 'allowed',
+      reason: 'Demande de renvoi d’e-mail de vérification autorisée (réponse générique).',
+    });
+    await sleep(180);
+    res.json({
+      ok: true,
+      message:
+        'Si un compte non vérifié existe pour cette adresse, un nouvel e-mail de confirmation peut être envoyé.',
+    });
+  });
+
+  // Password reset request (anti-enumeration + honeypot + IP & per-account rate limit)
   app.post('/api/auth/forgot-password', requireSafeOriginHeader, forgotLimiter, async (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
@@ -729,6 +847,15 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
 
     if (!EMAIL_RE.test(email)) {
       res.status(400).json({ error: 'Veuillez saisir une adresse e-mail valide.' });
+      return;
+    }
+
+    const acctLimit = checkAccountThrottle('reset', email, 3, 30 * 60_000);
+    if (!acctLimit.allowed) {
+      res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+      res.status(429).json({
+        error: 'Trop de demandes de réinitialisation pour cette adresse. Patientez avant de réessayer.',
+      });
       return;
     }
 

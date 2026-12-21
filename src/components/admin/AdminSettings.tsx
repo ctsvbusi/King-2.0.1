@@ -15,7 +15,7 @@ import {
   UserPlus,
   Wrench,
 } from 'lucide-react';
-import type { AuditLogEntry, NotificationPreferences, PlatformSettings, UserAccount } from '../../types';
+import type { AuditLogEntry, ClientTab, NotificationPreferences, PlatformSettings, UserAccount } from '../../types';
 import type { ActionResult } from '../../hooks/usePlatformStore';
 import { formatFullDate, formatMessageTime } from '../../utils/formatters';
 import { getOrCreateBrowserDeviceId } from '../../utils/deviceInfo';
@@ -110,6 +110,10 @@ export function AdminSettings({
       settings.maintenanceNotice ??
       'Une opération de maintenance est en cours. Certaines fonctionnalités peuvent être ralenties.',
   );
+  const [maintenanceEta, setMaintenanceEta] = useState(settings.maintenanceEta ?? '');
+  const [maintenanceModules, setMaintenanceModules] = useState<Partial<Record<ClientTab, boolean>>>(
+    settings.maintenanceModules ?? {},
+  );
 
   const authHistory = auditLogs
     .filter((l) => l.actionType === 'auth_login' || l.actionType === 'auth_logout' || l.actionType === 'password_change')
@@ -168,11 +172,16 @@ export function AdminSettings({
       maintenanceEnabled,
       maintenanceMessage,
       maintenanceNotice: maintenanceMessage,
+      maintenanceEta: maintenanceEta.trim(),
+      maintenanceModules,
     });
+    const activeZones = Object.values(maintenanceModules).filter(Boolean).length;
     onToast(
       maintenanceEnabled
-        ? 'Mode maintenance activé (bandeau visible côté client).'
-        : 'Mode maintenance désactivé.',
+        ? 'Maintenance globale activée (espace administrateur conservé).'
+        : activeZones > 0
+          ? `Maintenance activée sur ${activeZones} module(s).`
+          : 'Maintenance désactivée.',
     );
   };
 
@@ -426,7 +435,7 @@ export function AdminSettings({
                 className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#2A1515] border border-[#4A2222] text-[#FCA5A5] text-xs font-semibold hover:bg-[#381C1C]"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                Réinitialiser les données de démonstration
+                Réinitialiser les données locales
               </button>
             </div>
           </div>
@@ -580,9 +589,9 @@ export function AdminSettings({
           <h3 className="font-display font-semibold text-base text-white">Maintenance</h3>
           <label className="flex items-center justify-between gap-4 rounded-xl bg-[#0B0F0C] border border-[#202924] p-4 cursor-pointer">
             <div>
-              <p className="text-sm font-semibold text-white">Activer le bandeau de maintenance</p>
+              <p className="text-sm font-semibold text-white">Activer la maintenance globale</p>
               <p className="text-xs text-[#9BA59F] mt-0.5">
-                Affiche un message d’information en haut de l’espace client sans bloquer l’administration.
+                Affiche la page de maintenance sur tout l’espace client sans bloquer l’administration.
               </p>
             </div>
             <input
@@ -592,6 +601,52 @@ export function AdminSettings({
               className="accent-[#20D65A] w-4 h-4 shrink-0"
             />
           </label>
+
+          <div className="space-y-2">
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F]">
+              Maintenance ciblée par zone
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'accueil', label: 'Accueil' },
+                  { id: 'explorer', label: 'Explorer' },
+                  { id: 'projet', label: 'Projet' },
+                  { id: 'discussions', label: 'Discussions' },
+                  { id: 'profil', label: 'Profil' },
+                ] as { id: ClientTab; label: string }[]
+              ).map((mod) => (
+                <label
+                  key={mod.id}
+                  className="flex items-center justify-between gap-2 rounded-xl bg-[#0B0F0C] border border-[#202924] px-3 py-2.5 text-xs text-white cursor-pointer"
+                >
+                  <span>{mod.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(maintenanceModules[mod.id])}
+                    onChange={(e) =>
+                      setMaintenanceModules((prev) => ({ ...prev, [mod.id]: e.target.checked }))
+                    }
+                    className="accent-[#20D65A] w-4 h-4 shrink-0"
+                  />
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <label className="block">
+            <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
+              Disponibilité estimée (optionnel)
+            </span>
+            <input
+              type="text"
+              value={maintenanceEta}
+              onChange={(e) => setMaintenanceEta(e.target.value)}
+              placeholder="Ex. : aujourd’hui à 18 h 00 GMT"
+              className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white placeholder:text-[#6E7872] focus:border-[#20D65A] outline-none"
+            />
+          </label>
+
           <label className="block">
             <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
               Message affiché aux visiteurs
@@ -624,14 +679,14 @@ export function AdminSettings({
       <ConfirmModal
         open={confirmReset}
         destructive
-        title="Réinitialiser toutes les données ?"
-        description="Toutes les modifications locales (projets, demandes, comptes, messages, journaux) seront remplacées par les données initiales de démonstration."
+        title="Réinitialiser toutes les données locales ?"
+        description="Toutes les données enregistrées dans ce navigateur (projets, demandes, comptes locaux, messages, journaux) seront effacées. L’application reviendra à un état vide propre."
         confirmLabel="Réinitialiser"
         onCancel={() => setConfirmReset(false)}
         onConfirm={() => {
           setConfirmReset(false);
           onResetDemo();
-          onToast('Données de démonstration réinitialisées.');
+          onToast('Données locales réinitialisées (état vide propre).');
         }}
       />
     </div>

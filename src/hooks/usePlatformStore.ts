@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { SEED_DATABASE } from '../data/seedData';
+import { EMPTY_DATABASE } from '../data/emptyDatabase';
 import type {
   AppDatabase,
   AttachmentMeta,
@@ -31,19 +31,24 @@ import {
   serverAdminClaim,
   serverChangePassword,
   serverCheckSession,
+  serverCheckVerificationResendGuard,
   serverDemoLogin,
   serverFirebaseGoogleLogin,
   serverLogin,
   serverLogout,
-  serverRegister,
+  serverRevokeAllMySessions,
   syncSharedProjectMetadata,
   unpublishBuildOnServer,
 } from '../utils/buildApi';
-import { signInWithGooglePopup, signOutFirebaseClient } from '../utils/firebaseClient';
+import {
+  resendFirebaseVerificationEmail,
+  signInWithFirebaseEmail,
+  signInWithGooglePopup,
+  signOutFirebaseClient,
+} from '../utils/firebaseClient';
 
 const STORAGE_KEY = 'king_yvan_platform_v2';
 const SESSION_KEY = 'king_yvan_session_user_id';
-const SEED_V3_FLAG = 'king_yvan_seed_v3_projects';
 
 function createAuditEntry(
   actionType: AuditActionType,
@@ -76,51 +81,36 @@ function createHistoryEntry(action: string, detail: string, actorName: string): 
 }
 
 function normalizeDatabase(raw: AppDatabase): AppDatabase {
-  const seedAdmin = SEED_DATABASE.users.find((u) => u.id === 'user_admin_demo');
-  const seedClient = SEED_DATABASE.users.find((u) => u.id === 'user_client_demo');
-  let users = Array.isArray(raw.users)
+  const users = Array.isArray(raw.users)
     ? raw.users.map((u) => ({ ...u, password: '' })) // Scrub any legacy plaintext passwords stored in browser
-    : [...SEED_DATABASE.users];
-
-  if (seedAdmin) {
-    const idx = users.findIndex(
-      (u) => u.id === seedAdmin.id || u.email.trim().toLowerCase() === seedAdmin.email.toLowerCase(),
-    );
-    if (idx >= 0) {
-      const existing = users[idx];
-      users[idx] = {
-        ...existing,
-        id: seedAdmin.id,
-        email: seedAdmin.email,
-        role: 'admin',
-        status: 'active',
-        deletedAt: undefined,
-        password: '',
-      };
-    } else {
-      users = [{ ...seedAdmin, password: '' }, ...users];
-    }
-  }
-
-  if (seedClient && !users.some((u) => u.email.trim().toLowerCase() === seedClient.email.toLowerCase())) {
-    users = [{ ...seedClient, password: '' }, ...users];
-  }
+    : [];
 
   return {
+    ...EMPTY_DATABASE,
     ...raw,
     users,
+    projects: Array.isArray(raw.projects) ? raw.projects : [],
+    requests: Array.isArray(raw.requests) ? raw.requests : [],
+    likes: Array.isArray(raw.likes) ? raw.likes : [],
+    conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
+    messages: Array.isArray(raw.messages) ? raw.messages : [],
+    notifications: Array.isArray(raw.notifications) ? raw.notifications : [],
+    activities: Array.isArray(raw.activities) ? raw.activities : [],
     auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : [],
     settings: {
+      ...EMPTY_DATABASE.settings,
       ...raw.settings,
-      maintenanceEnabled: raw.settings.maintenanceEnabled ?? false,
+      maintenanceEnabled: raw.settings?.maintenanceEnabled ?? false,
       maintenanceMessage:
-        raw.settings.maintenanceMessage ?? raw.settings.maintenanceNotice ?? '',
-      accentColor: raw.settings.accentColor ?? '#20D65A',
+        raw.settings?.maintenanceMessage ?? raw.settings?.maintenanceNotice ?? '',
+      maintenanceEta: raw.settings?.maintenanceEta ?? '',
+      maintenanceModules: raw.settings?.maintenanceModules ?? {},
+      accentColor: raw.settings?.accentColor ?? '#20D65A',
       notificationPrefs: {
-        newRequest: raw.settings.notificationPrefs?.newRequest ?? true,
-        newUser: raw.settings.notificationPrefs?.newUser ?? true,
-        newMessage: raw.settings.notificationPrefs?.newMessage ?? true,
-        projectPublished: raw.settings.notificationPrefs?.projectPublished ?? true,
+        newRequest: raw.settings?.notificationPrefs?.newRequest ?? true,
+        newUser: raw.settings?.notificationPrefs?.newUser ?? true,
+        newMessage: raw.settings?.notificationPrefs?.newMessage ?? true,
+        projectPublished: raw.settings?.notificationPrefs?.projectPublished ?? true,
       },
     },
   };
@@ -130,28 +120,15 @@ function loadDatabase(): AppDatabase {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      localStorage.setItem(SEED_V3_FLAG, '1');
-      return normalizeDatabase(SEED_DATABASE);
+      return normalizeDatabase(EMPTY_DATABASE);
     }
     const parsed = JSON.parse(raw) as AppDatabase;
     if (!parsed || !Array.isArray(parsed.users) || !Array.isArray(parsed.projects)) {
-      return normalizeDatabase(SEED_DATABASE);
-    }
-    // One-time merge for newly added catalog projects so existing browser state keeps user data
-    if (!localStorage.getItem(SEED_V3_FLAG)) {
-      const existingIds = new Set(parsed.projects.map((p) => p.id));
-      const newSeedProjects = SEED_DATABASE.projects.filter((p) => !existingIds.has(p.id));
-      localStorage.setItem(SEED_V3_FLAG, '1');
-      if (newSeedProjects.length > 0) {
-        return normalizeDatabase({
-          ...parsed,
-          projects: [...parsed.projects, ...newSeedProjects],
-        });
-      }
+      return normalizeDatabase(EMPTY_DATABASE);
     }
     return normalizeDatabase(parsed);
   } catch {
-    return normalizeDatabase(SEED_DATABASE);
+    return normalizeDatabase(EMPTY_DATABASE);
   }
 }
 
@@ -179,6 +156,9 @@ export interface CreateRequestInput {
 export interface ActionResult<T = void> {
   ok: boolean;
   error?: string;
+  code?: string;
+  requiresEmailVerification?: boolean;
+  message?: string;
   data?: T;
 }
 
@@ -368,164 +348,6 @@ export function usePlatformStore() {
     };
   }, [sessionUserId, currentUser?.id, currentUser?.status, currentUser?.deletedAt]);
 
-  const login = useCallback(
-    async (email: string, password: string): Promise<ActionResult<UserAccount>> => {
-      const normalized = email.trim().toLowerCase();
-      const serverRes = await serverLogin(normalized, password);
-      if (!serverRes.ok) {
-        return { ok: false, error: serverRes.error };
-      }
-
-      const srvUser = serverRes.data.user;
-      const existing = db.users.find(
-        (u) => u.id === srvUser.id || u.email.trim().toLowerCase() === srvUser.email.toLowerCase(),
-      );
-      const now = new Date().toISOString();
-      const currentDevice = detectCurrentDevice(existing?.location || 'Abidjan, Côte d’Ivoire', now);
-      const parts = srvUser.name.trim().split(/\s+/);
-      const initials =
-        ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? parts[0]?.[1] ?? '')).toUpperCase() || 'KY';
-
-      const activeUser: UserAccount = {
-        id: srvUser.id,
-        name: srvUser.name,
-        handle: srvUser.handle || existing?.handle || '@membre',
-        email: srvUser.email,
-        password: '', // Never persist passwords in browser state/localStorage
-        phone: existing?.phone,
-        bio: existing?.bio || 'Membre KING YVAN Digital Experience Platform',
-        location: existing?.location || 'Abidjan, Côte d’Ivoire',
-        website: existing?.website,
-        avatarInitials: existing?.avatarInitials || initials,
-        avatarColor: existing?.avatarColor || (srvUser.role === 'admin' ? '#15803D' : '#166534'),
-        avatarUrl: existing?.avatarUrl,
-        role: srvUser.role, // Strictly server-verified role
-        status: srvUser.status === 'active' ? 'active' : 'suspended',
-        verified: srvUser.emailVerified,
-        createdAt: existing?.createdAt || srvUser.createdAt,
-        lastActiveAt: now,
-        devices: upsertDeviceSession(existing?.devices, currentDevice),
-      };
-
-      const log = createAuditEntry(
-        'auth_login',
-        activeUser.name,
-        activeUser.role,
-        `Connexion vérifiée côté serveur (${activeUser.email})`,
-        activeUser.name,
-      );
-      setDb((prev) => {
-        const exists = prev.users.some((u) => u.id === activeUser.id);
-        return {
-          ...prev,
-          users: exists
-            ? prev.users.map((u) => (u.id === activeUser.id ? activeUser : u))
-            : [activeUser, ...prev.users],
-          auditLogs: [log, ...(prev.auditLogs ?? [])].slice(0, 250),
-        };
-      });
-      setSessionUserId(activeUser.id);
-      void syncSharedProjectsFromServer();
-      return { ok: true, data: activeUser };
-    },
-    [db.users, syncSharedProjectsFromServer],
-  );
-
-  const register = useCallback(
-    async (input: {
-      name: string;
-      email: string;
-      password: string;
-      phone?: string;
-      website_url_hp?: string;
-      challengeToken?: string | null;
-    }): Promise<ActionResult<UserAccount>> => {
-      if (!db.settings.allowPublicRegistration) {
-        return { ok: false, error: 'Les nouvelles inscriptions sont temporairement désactivées.' };
-      }
-      const serverRes = await serverRegister({
-        name: input.name.trim(),
-        email: input.email.trim().toLowerCase(),
-        password: input.password,
-        website_url_hp: input.website_url_hp,
-        challengeToken: input.challengeToken,
-      });
-      if (!serverRes.ok) {
-        return { ok: false, error: serverRes.error };
-      }
-      const srvUser = serverRes.data.user;
-      const parts = srvUser.name.trim().split(/\s+/);
-      const initials =
-        ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? parts[0]?.[1] ?? '')).toUpperCase() || 'KY';
-      const now = new Date().toISOString();
-      const currentDevice = detectCurrentDevice('Abidjan, Côte d’Ivoire', now);
-      const newUser: UserAccount = {
-        id: srvUser.id,
-        name: srvUser.name,
-        handle: srvUser.handle || '@client',
-        email: srvUser.email,
-        password: '', // Never store passwords client-side
-        phone: input.phone?.trim() || undefined,
-        bio: 'Membre KING YVAN Digital Experience Platform',
-        location: 'Abidjan, Côte d’Ivoire',
-        avatarInitials: initials,
-        avatarColor: '#166534',
-        role: srvUser.role, // Server always forces 'client'
-        status: 'active',
-        verified: srvUser.emailVerified,
-        createdAt: srvUser.createdAt || now,
-        lastActiveAt: now,
-        devices: [currentDevice],
-      };
-
-      const allowNewUserNotif = db.settings.notificationPrefs?.newUser ?? true;
-      setDb((prev) => ({
-        ...prev,
-        users: [newUser, ...prev.users.filter((u) => u.id !== newUser.id)],
-        notifications: allowNewUserNotif
-          ? [
-              {
-                id: generateId('notif'),
-                recipientId: 'admin',
-                type: 'new_user',
-                title: 'Nouvelle inscription',
-                message: `${newUser.name} (${newUser.email}) a rejoint la plateforme.`,
-                targetSection: 'users',
-                targetId: newUser.id,
-                read: false,
-                createdAt: now,
-              },
-              ...prev.notifications,
-            ]
-          : prev.notifications,
-        activities: [
-          {
-            id: generateId('act'),
-            type: 'registration',
-            title: 'Nouvelle inscription',
-            detail: `${newUser.name} · ${newUser.email}`,
-            createdAt: now,
-          },
-          ...prev.activities,
-        ],
-        auditLogs: [
-          createAuditEntry(
-            'auth_login',
-            newUser.name,
-            newUser.role,
-            `Inscription vérifiée côté serveur (${newUser.email})`,
-            newUser.name,
-          ),
-          ...(prev.auditLogs ?? []),
-        ].slice(0, 250),
-      }));
-      setSessionUserId(newUser.id);
-      void syncSharedProjectsFromServer();
-      return { ok: true, data: newUser };
-    },
-    [db.settings.allowPublicRegistration, db.settings.notificationPrefs?.newUser, syncSharedProjectsFromServer],
-  );
-
   const applyServerAuthenticatedUser = useCallback(
     (
       srvUser: {
@@ -554,7 +376,7 @@ export function usePlatformStore() {
         name: srvUser.name,
         handle: srvUser.handle || existing?.handle || '@membre',
         email: srvUser.email,
-        password: '',
+        password: '', // Never persist passwords in browser state/localStorage
         phone: existing?.phone,
         bio: existing?.bio || 'Membre de la plateforme',
         location: existing?.location || 'Abidjan, Côte d’Ivoire',
@@ -562,7 +384,7 @@ export function usePlatformStore() {
         avatarInitials: existing?.avatarInitials || initials,
         avatarColor: existing?.avatarColor || (srvUser.role === 'admin' ? '#15803D' : '#166534'),
         avatarUrl: existing?.avatarUrl || extra?.avatarUrl || undefined,
-        role: srvUser.role,
+        role: srvUser.role, // Strictly server-verified role
         status: srvUser.status === 'active' ? 'active' : 'suspended',
         verified: srvUser.emailVerified,
         createdAt: existing?.createdAt || srvUser.createdAt || now,
@@ -592,6 +414,77 @@ export function usePlatformStore() {
       return activeUser;
     },
     [db.users, syncSharedProjectsFromServer],
+  );
+
+  const login = useCallback(
+    async (email: string, password: string): Promise<ActionResult<UserAccount>> => {
+      const normalized = email.trim().toLowerCase();
+
+      // 1) Try native Firebase Email/Password authentication first (checks reload + emailVerified)
+      const fbRes = await signInWithFirebaseEmail(normalized, password);
+      if (fbRes.ok) {
+        const exchange = await serverFirebaseGoogleLogin(fbRes.idToken);
+        if (!exchange.ok) {
+          void signOutFirebaseClient();
+          return { ok: false, code: exchange.code, error: exchange.error };
+        }
+        return {
+          ok: true,
+          data: applyServerAuthenticatedUser(exchange.data.user, {
+            avatarUrl: exchange.data.picture || fbRes.photoURL,
+          }),
+        };
+      }
+      if (fbRes.code === 'EMAIL_NOT_VERIFIED') {
+        return { ok: false, code: 'EMAIL_NOT_VERIFIED', error: fbRes.error };
+      }
+      if (fbRes.code === 'RATE_LIMITED') {
+        return { ok: false, code: 'RATE_LIMITED', error: fbRes.error };
+      }
+
+      // 2) Fallback to server-side login (supports server-only admin/demo accounts or unmigrated accounts)
+      const serverRes = await serverLogin(normalized, password);
+      if (!serverRes.ok) {
+        return { ok: false, code: serverRes.code, error: serverRes.error };
+      }
+
+      return { ok: true, data: applyServerAuthenticatedUser(serverRes.data.user) };
+    },
+    [applyServerAuthenticatedUser],
+  );
+
+  const resendVerification = useCallback(
+    async (input: {
+      email: string;
+      password: string;
+      website_url_hp?: string;
+      challengeToken?: string | null;
+    }): Promise<ActionResult<{ alreadyVerified?: boolean }>> => {
+      const cleanEmail = input.email.trim().toLowerCase();
+      if (!cleanEmail) {
+        return { ok: false, error: 'Adresse e-mail requise.' };
+      }
+      const guard = await serverCheckVerificationResendGuard({
+        email: cleanEmail,
+        website_url_hp: input.website_url_hp,
+        challengeToken: input.challengeToken,
+      });
+      if (!guard.ok) {
+        return { ok: false, error: guard.error || 'Trop de demandes. Patientez quelques minutes.' };
+      }
+      const fbRes = await resendFirebaseVerificationEmail(cleanEmail, input.password);
+      if (!fbRes.ok) {
+        return { ok: false, error: fbRes.error };
+      }
+      return {
+        ok: true,
+        data: { alreadyVerified: Boolean(fbRes.alreadyVerified) },
+        message: fbRes.alreadyVerified
+          ? 'Votre adresse e-mail est déjà vérifiée. Vous pouvez maintenant vous connecter.'
+          : 'Un nouveau lien de vérification a été envoyé. Vérifiez aussi vos courriers indésirables.',
+      };
+    },
+    [],
   );
 
   const demoLogin = useCallback(
@@ -633,6 +526,42 @@ export function usePlatformStore() {
       }),
     };
   }, [applyServerAuthenticatedUser]);
+
+  const revokeAllMySessions = useCallback(async (): Promise<ActionResult<{ revokedCount: number }>> => {
+    const res = await serverRevokeAllMySessions();
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    void signOutFirebaseClient();
+    if (currentUser) {
+      const now = new Date().toISOString();
+      const log = createAuditEntry(
+        'auth_logout',
+        currentUser.name,
+        currentUser.role,
+        `Révocation globale de toutes les sessions (${res.revokedCount} révoquée(s))`,
+        currentUser.name,
+      );
+      setDb((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === currentUser.id
+            ? {
+                ...u,
+                devices: (u.devices ?? []).map((d) => ({
+                  ...d,
+                  isConnected: false,
+                  lastActiveAt: now,
+                })),
+              }
+            : u,
+        ),
+        auditLogs: [log, ...(prev.auditLogs ?? [])].slice(0, 250),
+      }));
+    }
+    setSessionUserId(null);
+    return { ok: true, data: { revokedCount: res.revokedCount } };
+  }, [currentUser]);
 
   const logout = useCallback(() => {
     void serverLogout();
@@ -1951,7 +1880,7 @@ export function usePlatformStore() {
   );
 
   const resetDemoData = useCallback(() => {
-    setDb(normalizeDatabase(SEED_DATABASE));
+    setDb(normalizeDatabase(EMPTY_DATABASE));
     setSessionUserId(null);
     try {
       localStorage.removeItem(STORAGE_KEY);
@@ -1968,7 +1897,8 @@ export function usePlatformStore() {
     googleLogin,
     demoLogin,
     claimAdmin,
-    register,
+    resendVerification,
+    revokeAllMySessions,
     logout,
     updateProfile,
     toggleLike,

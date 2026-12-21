@@ -1,14 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
-  ArrowLeft,
-  Check,
   Crown,
   Eye,
   EyeOff,
   Lock,
   LogIn,
-  Phone,
-  ShieldCheck,
+  MailCheck,
+  RefreshCw,
   User,
   Users,
 } from 'lucide-react';
@@ -16,6 +14,7 @@ import type { ActionResult } from '../hooks/usePlatformStore';
 import type { UserAccount } from '../types';
 import { SecurityHoneypot, useFormSecurityChallenge } from './SecurityHoneypot';
 import { fetchAuthStatus, serverForgotPassword, type ServerAuthStatus } from '../utils/buildApi';
+import { sendFirebasePasswordReset } from '../utils/firebaseClient';
 
 interface AuthScreenProps {
   onClose?: () => void;
@@ -23,14 +22,12 @@ interface AuthScreenProps {
   onGoogleLogin?: () => Promise<ActionResult<UserAccount>>;
   onDemoLogin?: (role: 'client' | 'admin') => Promise<ActionResult<UserAccount>>;
   onAdminClaim?: (input: { name: string; email: string; password: string }) => Promise<ActionResult<UserAccount>>;
-  onRegister: (input: {
-    name: string;
+  onResendVerification?: (input: {
     email: string;
     password: string;
-    phone?: string;
     website_url_hp?: string;
     challengeToken?: string | null;
-  }) => Promise<ActionResult<UserAccount>>;
+  }) => Promise<ActionResult<{ alreadyVerified?: boolean }>>;
   onSuccess: (user: UserAccount) => void;
   contextMessage?: string;
 }
@@ -57,8 +54,6 @@ function GoogleMark({ className = 'w-5 h-5' }: { className?: string }) {
     </svg>
   );
 }
-
-const REMEMBERED_EMAIL_KEY = 'ky_remembered_email';
 
 function KySlashMark({ className = 'w-28 h-20' }: { className?: string }) {
   return (
@@ -196,40 +191,35 @@ function AuthBackdropRibbons() {
 }
 
 export function AuthScreen({
-  onClose,
   onLogin,
   onGoogleLogin,
   onDemoLogin,
   onAdminClaim,
-  onRegister,
+  onResendVerification,
   onSuccess,
   contextMessage,
 }: AuthScreenProps) {
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'admin_setup'>('login');
-  const [email, setEmail] = useState(() => {
-    try {
-      return localStorage.getItem(REMEMBERED_EMAIL_KEY) ?? '';
-    } catch {
-      return '';
-    }
-  });
-  const [rememberMe, setRememberMe] = useState(() => {
-    try {
-      return Boolean(localStorage.getItem(REMEMBERED_EMAIL_KEY));
-    } catch {
-      return false;
-    }
-  });
+  const [mode, setMode] = useState<'login' | 'forgot' | 'admin_setup' | 'verify_email'>('login');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [forgotMessage, setForgotMessage] = useState<string | null>(null);
+  const [verifyInfo, setVerifyInfo] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [authStatus, setAuthStatus] = useState<ServerAuthStatus | null>(null);
   const [mascotFailed, setMascotFailed] = useState(false);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   useEffect(() => {
     let cancelled = false;
@@ -246,28 +236,59 @@ export function AuthScreen({
     };
   }, [onAdminClaim]);
 
-  const formGuard = useFormSecurityChallenge(mode === 'register' || mode === 'forgot');
+  const formGuard = useFormSecurityChallenge(mode === 'forgot' || mode === 'verify_email');
 
-  const switchMode = (nextMode: 'login' | 'register' | 'forgot' | 'admin_setup') => {
+  const switchMode = (nextMode: 'login' | 'forgot' | 'admin_setup' | 'verify_email') => {
     setError(null);
     setForgotMessage(null);
+    if (nextMode !== 'verify_email') {
+      setVerifyInfo(null);
+    }
     setMode(nextMode);
     formGuard.setHoneypotValue('');
-    if (nextMode === 'register' || nextMode === 'forgot') {
+    if (nextMode === 'forgot' || nextMode === 'verify_email') {
       void formGuard.refreshChallenge();
     }
-    if (nextMode === 'register' || nextMode === 'admin_setup') {
+    if (nextMode === 'admin_setup') {
       setPassword('');
     }
   };
 
-  const handleBackAction = () => {
-    if (mode === 'forgot' || mode === 'register') {
-      switchMode('login');
+  const handleResendLink = async () => {
+    if (submitting || resendCooldown > 0 || !onResendVerification) return;
+    if (!email.trim()) {
+      setError('Adresse e-mail manquante.');
       return;
     }
-    if (onClose) {
-      onClose();
+    if (!password) {
+      setError('Saisissez votre mot de passe ci-dessous pour renvoyer le lien de confirmation.');
+      return;
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await onResendVerification({
+        email: email.trim(),
+        password,
+        website_url_hp: formGuard.honeypotValue,
+        challengeToken: formGuard.challengeToken,
+      });
+      void formGuard.refreshChallenge();
+      if (!res.ok) {
+        setError(res.error || 'Impossible de renvoyer le lien de vérification.');
+        return;
+      }
+      setVerifyInfo(
+        res.message ||
+          'Un nouveau lien de vérification vient d’être envoyé à votre adresse e-mail.',
+      );
+      if (res.data?.alreadyVerified) {
+        setResendCooldown(0);
+      } else {
+        setResendCooldown(60);
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -279,6 +300,11 @@ export function AuthScreen({
     setSubmitting(true);
 
     try {
+      if (mode === 'verify_email') {
+        await handleResendLink();
+        return;
+      }
+
       if (mode === 'admin_setup' && onAdminClaim) {
         const res = await onAdminClaim({ name: name.trim() || 'Administrateur', email, password });
         if (!res.ok || !res.data) {
@@ -304,47 +330,35 @@ export function AuthScreen({
           void formGuard.refreshChallenge();
           return;
         }
+        const fbReset = await sendFirebasePasswordReset(email);
+        if (!fbReset.ok && fbReset.error) {
+          setError(fbReset.error);
+          return;
+        }
         setForgotMessage(
           res.message ||
-            'Si un compte est associé à cette adresse e-mail, les instructions ont été préparées.',
+            'Si un compte est associé à cette adresse e-mail, un lien de réinitialisation a été envoyé.',
         );
         return;
       }
 
       if (mode === 'login') {
-        try {
-          if (rememberMe && email.trim()) {
-            localStorage.setItem(REMEMBERED_EMAIL_KEY, email.trim());
-          } else {
-            localStorage.removeItem(REMEMBERED_EMAIL_KEY);
-          }
-        } catch {
-          // ignore storage errors
-        }
-
         const res = await onLogin(email, password);
         if (!res.ok || !res.data) {
+          if (res.code === 'EMAIL_NOT_VERIFIED') {
+            setVerifyInfo(
+              res.error ||
+                'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien reçu par e-mail avant de vous connecter.',
+            );
+            setError(null);
+            switchMode('verify_email');
+            return;
+          }
           setError(res.error || 'Connexion impossible.');
           return;
         }
         onSuccess(res.data);
-        return;
       }
-
-      const res = await onRegister({
-        name,
-        email,
-        password,
-        phone,
-        website_url_hp: formGuard.honeypotValue,
-        challengeToken: formGuard.challengeToken,
-      });
-      if (!res.ok || !res.data) {
-        setError(res.error || 'Inscription impossible.');
-        void formGuard.refreshChallenge();
-        return;
-      }
-      onSuccess(res.data);
     } finally {
       setSubmitting(false);
     }
@@ -388,8 +402,8 @@ export function AuthScreen({
   const titleText =
     mode === 'login'
       ? 'Connexion'
-      : mode === 'register'
-        ? 'Inscription'
+      : mode === 'verify_email'
+        ? 'Vérification'
         : mode === 'admin_setup'
           ? 'Admin initial'
           : 'Récupération';
@@ -398,42 +412,17 @@ export function AuthScreen({
     contextMessage ||
     (mode === 'login'
       ? 'Connectez-vous pour accéder à votre profil.'
-      : mode === 'register'
-        ? 'Créez votre compte pour suivre et valider vos projets.'
+      : mode === 'verify_email'
+        ? 'Confirmez votre adresse e-mail pour activer votre accès.'
         : mode === 'admin_setup'
           ? 'Définissez le compte administrateur initial (10 caractères min.).'
           : 'Indiquez votre e-mail pour recevoir un lien de réinitialisation.');
-
-  const showBackButton = Boolean(onClose) || mode === 'forgot' || mode === 'register';
 
   return (
     <div className="fixed inset-0 z-50 w-full h-[100dvh] overflow-y-auto bg-[#030604] text-white animate-ky-in">
       <AuthBackdropRibbons />
 
-      <div className="relative z-10 min-h-[100dvh] w-full flex flex-col justify-between px-4 sm:px-6 lg:px-12 py-4 sm:py-6">
-        {/* Top Action Bar */}
-        <header className="w-full max-w-[1160px] mx-auto flex items-center justify-between min-h-[44px]">
-          {showBackButton ? (
-            <button
-              type="button"
-              onClick={handleBackAction}
-              className="w-11 h-11 rounded-full bg-[#131915]/85 backdrop-blur-md border border-white/12 flex items-center justify-center text-white hover:border-[#24F56A]/70 hover:text-[#3DFF82] transition-colors shrink-0"
-              aria-label={
-                mode === 'forgot' || mode === 'register' ? 'Retour à la connexion' : 'Fermer'
-              }
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-          ) : (
-            <span className="w-11 h-11" aria-hidden="true" />
-          )}
-
-          <div className="flex items-center gap-2 text-xs text-[#9AB0A2]">
-            <ShieldCheck className="w-4 h-4 text-[#24F56A] shrink-0" />
-            <span className="hidden sm:inline whitespace-nowrap">Connexion sécurisée</span>
-          </div>
-        </header>
-
+      <div className="relative z-10 min-h-[100dvh] w-full flex flex-col justify-center px-4 sm:px-6 lg:px-12 py-6">
         {/* Main Responsive Content */}
         <main className="w-full max-w-[440px] lg:max-w-[1080px] mx-auto my-auto flex flex-col lg:grid lg:grid-cols-12 lg:items-center lg:gap-12 pt-1 pb-4">
           {/* Hero Section (Mascot + KY Mark + Title) */}
@@ -516,45 +505,120 @@ export function AuthScreen({
           {/* Neon Emerald Glassmorphic Form Card */}
           <div className="relative z-20 lg:col-span-6 w-full lg:max-w-[450px] lg:ml-auto">
             <div className="ky-auth-card rounded-[28px] p-5 sm:p-7 space-y-5">
+              {mode === 'verify_email' ? (
+                <div className="space-y-4">
+                  <div className="flex items-start gap-3 rounded-2xl bg-[#0D2B17]/90 border border-[#20F264]/40 px-4 py-3.5">
+                    <MailCheck className="w-5 h-5 text-[#24F56A] shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-xs sm:text-[13px] text-[#D7F5DF] leading-relaxed">
+                      <p className="font-semibold text-white">Vérifiez votre boîte de réception</p>
+                      <p>
+                        {verifyInfo ||
+                          `Un lien de confirmation a été envoyé à ${email || 'votre adresse e-mail'}. Pensez à vérifier vos courriers indésirables.`}
+                      </p>
+                    </div>
+                  </div>
+
+                  <SecurityHoneypot
+                    value={formGuard.honeypotValue}
+                    onChange={formGuard.setHoneypotValue}
+                  />
+
+                  <div className="space-y-2.5">
+                    <div className="relative">
+                      <User className="w-5 h-5 text-[#E8F0EB] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="email"
+                        required
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="Adresse e-mail"
+                        aria-label="Adresse e-mail"
+                        autoComplete="email"
+                        className="w-full min-h-[52px] rounded-[20px] bg-[#161D19]/88 border border-white/14 pl-12 pr-4 py-3 text-[15px] text-white placeholder:text-[#9CA8A1] focus:border-[#24F56A] focus:outline-none focus:ring-1 focus:ring-[#24F56A]/50 transition-colors"
+                      />
+                    </div>
+
+                    <div className="relative">
+                      <Lock className="w-5 h-5 text-[#E8F0EB] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="Mot de passe (requis pour renvoyer le lien)"
+                        aria-label="Mot de passe"
+                        autoComplete="current-password"
+                        className="w-full min-h-[52px] rounded-[20px] bg-[#161D19]/88 border border-white/14 pl-12 pr-12 py-3 text-[14px] text-white placeholder:text-[#9CA8A1] focus:border-[#24F56A] focus:outline-none focus:ring-1 focus:ring-[#24F56A]/50 transition-colors"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[#D8E2DC] hover:text-white transition-colors"
+                        aria-label={
+                          showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'
+                        }
+                      >
+                        {showPassword ? <Eye className="w-5 h-5" /> : <EyeOff className="w-5 h-5" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {error && (
+                    <div
+                      className="rounded-2xl bg-[#2A1414]/92 border border-[#5B2727] px-4 py-3 text-xs text-[#FCA5A5] leading-relaxed"
+                      role="alert"
+                    >
+                      {error}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    className="ky-auth-cta w-full min-h-[54px] inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-[20px] text-[#041108] font-display font-bold text-base transition-all active:scale-[0.99] cursor-pointer"
+                  >
+                    <span className="whitespace-nowrap">J’ai vérifié — Se connecter</span>
+                    <LogIn className="w-5 h-5 stroke-[2.25] shrink-0" />
+                  </button>
+
+                  {onResendVerification && (
+                    <button
+                      type="button"
+                      disabled={submitting || resendCooldown > 0}
+                      onClick={() => void handleResendLink()}
+                      className="w-full min-h-[50px] inline-flex items-center justify-center gap-2 px-4 py-3 rounded-[20px] bg-[#141A16]/90 border border-white/16 hover:border-[#24F56A]/70 text-sm font-semibold text-white transition-colors disabled:opacity-60 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-4 h-4 text-[#24F56A] ${submitting ? 'animate-spin' : ''}`} />
+                      <span className="whitespace-nowrap">
+                        {resendCooldown > 0
+                          ? `Renvoyer le lien (${resendCooldown}s)`
+                          : 'Renvoyer l’e-mail de vérification'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              ) : (
               <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
-                {(mode === 'register' || mode === 'forgot') && (
+                {mode === 'forgot' && (
                   <SecurityHoneypot
                     value={formGuard.honeypotValue}
                     onChange={formGuard.setHoneypotValue}
                   />
                 )}
 
-                {(mode === 'register' || mode === 'admin_setup') && (
-                  <>
-                    <div className="relative">
-                      <User className="w-5 h-5 text-[#E8F0EB] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        required
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        placeholder="Nom complet"
-                        aria-label="Nom complet"
-                        autoComplete="name"
-                        className="w-full min-h-[52px] rounded-[20px] bg-[#161D19]/88 border border-white/14 pl-12 pr-4 py-3 text-[15px] text-white placeholder:text-[#9CA8A1] focus:border-[#24F56A] focus:bg-[#142018]/92 focus:outline-none focus:ring-1 focus:ring-[#24F56A]/50 transition-colors"
-                      />
-                    </div>
-
-                    {mode === 'register' && (
-                      <div className="relative">
-                        <Phone className="w-5 h-5 text-[#E8F0EB] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="tel"
-                          value={phone}
-                          onChange={(e) => setPhone(e.target.value)}
-                          placeholder="Téléphone (facultatif)"
-                          aria-label="Téléphone"
-                          autoComplete="tel"
-                          className="w-full min-h-[52px] rounded-[20px] bg-[#161D19]/88 border border-white/14 pl-12 pr-4 py-3 text-[15px] text-white placeholder:text-[#9CA8A1] focus:border-[#24F56A] focus:bg-[#142018]/92 focus:outline-none focus:ring-1 focus:ring-[#24F56A]/50 transition-colors"
-                        />
-                      </div>
-                    )}
-                  </>
+                {mode === 'admin_setup' && (
+                  <div className="relative">
+                    <User className="w-5 h-5 text-[#E8F0EB] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      required
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Nom complet"
+                      aria-label="Nom complet"
+                      autoComplete="name"
+                      className="w-full min-h-[52px] rounded-[20px] bg-[#161D19]/88 border border-white/14 pl-12 pr-4 py-3 text-[15px] text-white placeholder:text-[#9CA8A1] focus:border-[#24F56A] focus:bg-[#142018]/92 focus:outline-none focus:ring-1 focus:ring-[#24F56A]/50 transition-colors"
+                    />
+                  </div>
                 )}
 
                 {/* Email Input */}
@@ -600,38 +664,6 @@ export function AuthScreen({
                   </div>
                 )}
 
-                {/* Remember me + Forgot password row */}
-                {mode === 'login' && (
-                  <div className="flex items-center justify-between gap-3 pt-1 px-0.5">
-                    <button
-                      type="button"
-                      role="checkbox"
-                      aria-checked={rememberMe}
-                      onClick={() => setRememberMe((prev) => !prev)}
-                      className="inline-flex items-center gap-2.5 min-h-[40px] text-xs sm:text-[13px] font-medium text-[#EFF5F1] hover:text-white transition-colors whitespace-nowrap"
-                    >
-                      <span
-                        className={`w-[22px] h-[22px] rounded-md border-[1.75px] flex items-center justify-center transition-colors shrink-0 ${
-                          rememberMe
-                            ? 'bg-[#20F264] border-[#20F264] text-[#041108]'
-                            : 'bg-transparent border-[#20F264]/90 text-transparent'
-                        }`}
-                      >
-                        <Check className="w-3.5 h-3.5 stroke-[3]" />
-                      </span>
-                      Se souvenir de moi
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => switchMode('forgot')}
-                      className="min-h-[40px] text-xs sm:text-[13px] font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap"
-                    >
-                      Mot de passe oublié ?
-                    </button>
-                  </div>
-                )}
-
                 {/* Error & Forgot Status Banners */}
                 {error && (
                   <div
@@ -659,19 +691,17 @@ export function AuthScreen({
                       ? 'Vérification…'
                       : mode === 'login'
                         ? 'Se connecter'
-                        : mode === 'register'
-                          ? 'Créer mon compte'
-                          : mode === 'admin_setup'
-                            ? 'Configurer l’admin'
-                            : 'Envoyer le lien'}
+                        : mode === 'admin_setup'
+                          ? 'Configurer l’admin'
+                          : 'Envoyer le lien'}
                   </span>
                   <LogIn className="w-5 h-5 stroke-[2.25] shrink-0" />
                 </button>
               </form>
+              )}
 
               {/* Primary Google Sign-In & Optional Server Demo Access */}
-              {((onGoogleLogin && (mode === 'login' || mode === 'register')) ||
-                (authStatus?.demoAuthEnabled && onDemoLogin && mode === 'login')) && (
+              {mode === 'login' && (onGoogleLogin || (authStatus?.demoAuthEnabled && onDemoLogin)) && (
                 <div className="space-y-3 pt-1">
                   <div className="flex items-center gap-3">
                     <span className="flex-1 h-px bg-white/14" />
@@ -681,7 +711,7 @@ export function AuthScreen({
                     <span className="flex-1 h-px bg-white/14" />
                   </div>
 
-                  {onGoogleLogin && (mode === 'login' || mode === 'register') && (
+                  {onGoogleLogin && (
                     <button
                       type="button"
                       disabled={submitting || googleSubmitting}
@@ -696,9 +726,7 @@ export function AuthScreen({
                           {googleSubmitting ? 'Connexion Google…' : 'Continuer avec Google'}
                         </p>
                         <p className="text-xs text-[#9AA6A0] truncate">
-                          {mode === 'register'
-                            ? 'Inscription rapide et sécurisée'
-                            : 'Authentification Google vérifiée'}
+                          Authentification Google vérifiée
                         </p>
                       </div>
                     </button>
@@ -730,64 +758,21 @@ export function AuthScreen({
                 </div>
               )}
 
-              {/* Account Switch Link */}
-              {mode !== 'admin_setup' && (
+              {/* Back to login link for secondary modes */}
+              {(mode === 'forgot' || mode === 'verify_email') && (
                 <p className="text-center text-xs sm:text-[13px] text-[#E4ECE7] pt-1">
-                  {mode === 'login' ? (
-                    <>
-                      Vous n’avez pas de compte ?{' '}
-                      <button
-                        type="button"
-                        onClick={() => switchMode('register')}
-                        className="font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap"
-                      >
-                        Créer un compte
-                      </button>
-                    </>
-                  ) : mode === 'register' ? (
-                    <>
-                      Vous avez déjà un compte ?{' '}
-                      <button
-                        type="button"
-                        onClick={() => switchMode('login')}
-                        className="font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap"
-                      >
-                        Se connecter
-                      </button>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => switchMode('login')}
-                      className="font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap"
-                    >
-                      Retour à la connexion
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login')}
+                    className="font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap"
+                  >
+                    Retour à la connexion
+                  </button>
                 </p>
               )}
             </div>
           </div>
         </main>
-
-        {/* Bottom Motto (Mobile) & Subtle Security Footer */}
-        <footer className="w-full max-w-[440px] lg:max-w-[1080px] mx-auto pt-4 pb-2 space-y-2">
-          <div className="flex lg:hidden items-center justify-center gap-4">
-            <span className="ky-auth-bar-glow h-[3px] w-10 rounded-full" aria-hidden="true" />
-            <div className="flex items-center gap-2.5 text-xs sm:text-[13px] font-medium text-[#EEF5F1] whitespace-nowrap">
-              <span>Achetez</span>
-              <span aria-hidden="true" className="text-[#24F56A]">
-                ·
-              </span>
-              <span>Vendez</span>
-              <span aria-hidden="true" className="text-[#24F56A]">
-                ·
-              </span>
-              <span>Échangez</span>
-            </div>
-            <span className="ky-auth-bar-glow h-[3px] w-10 rounded-full" aria-hidden="true" />
-          </div>
-        </footer>
       </div>
     </div>
   );
