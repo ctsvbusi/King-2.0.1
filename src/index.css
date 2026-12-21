@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ky-bg: #080A09;
+  --color-ky-surface: #141816;
+  --color-ky-surface-elevated: #1A201D;
+  --color-ky-border: #222925;
+  --color-ky-border-strong: #2E3832;
+  --color-ky-emerald: #20D65A;
+  --color-ky-emerald-hover: #27E564;
+  --color-ky-emerald-muted: #11301B;
+  --color-ky-muted: #9BA59F;
+  --color-ky-subtle: #6E7872;
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    background-color: #080A09;
+    color: #ffffff;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  button, a, input, textarea, select {
+    outline-color: #20D65A;
+  }
+
+  /* Subtle dark scrollbar */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #080A09;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #232B26;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #313D36;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ky-grid-bg {
+  background-image:
+    linear-gradient(to right, rgba(32, 214, 90, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(32, 214, 90, 0.04) 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+
+.ky-emerald-glow {
+  box-shadow: 0 0 0 1px rgba(32, 214, 90, 0.35), 0 12px 32px -12px rgba(32, 214, 90, 0.25);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+@keyframes ky-fade-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.animate-ky-in {
+  animation: ky-fade-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ky-in {
+    animation: none;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

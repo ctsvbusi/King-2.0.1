@@ -1,0 +1,6 @@
+{
+  "name": "KING YVAN Digital Experience Platform",
+  "description": "Plateforme web interactive de présentation, découverte, démonstration et gestion de projets numériques KING YVAN (espace client et espace administrateur).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,58 @@
+name: DJASSA Security & Build CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun (matches repository bun.lock)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (single lockfile strategy)
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: TypeScript type check
+        run: bun run lint
+
+      - name: Production frontend build
+        run: bun run build
+
+      - name: Scan frontend & repo for leaked secrets or hardcoded demo passwords
+        run: |
+          if grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|SUPABASE_SERVICE_ROLE_KEY\s*=\s*['\"]?[A-Za-z0-9._-]{20,}|service_role.*eyJ|AIza[0-9A-Za-z_-]{35}|AdminDemo2026!|ClientDemo2026!" src/ index.html server/ server.ts 2>/dev/null; then
+            echo "::error::Secret or hardcoded demo password pattern detected!"
+            exit 1
+          fi
+          if git ls-files | grep -E "(^\.env($|\.)|server/data/|storage/|\.pem$|\.key$|service-account.*\.json$)" | grep -v "^\.env\.example$"; then
+            echo "::error::Sensitive file tracked in Git!"
+            exit 1
+          fi
+          echo "Secret hygiene check passed."
+
+      - name: Run automated security test suite
+        run: bunx tsx scripts/verify-security.ts
