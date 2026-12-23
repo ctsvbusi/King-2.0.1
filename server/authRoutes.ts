@@ -2,12 +2,15 @@ import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import {
   addRiskSignal,
+  checkAndReserveOtpSend,
+  checkOtpVerifyAllowed,
   createBlockRecord,
   createServerSession,
   findAccountByEmail,
-  findAccountByFirebaseUid,
+  findAccountBySupabaseUid,
   findAccountById,
   getIpRiskScore,
+  getOtpCooldownStatus,
   hashIpKey,
   hashPassword,
   isAdminClaimed,
@@ -18,6 +21,8 @@ import {
   listSessionsSafe,
   liftBlockRecord,
   markAdminClaimed,
+  OTP_POLICY,
+  recordOtpVerifyOutcome,
   recordSecurityEvent,
   revokeAllSessionsForUser,
   revokeSessionById,
@@ -25,6 +30,7 @@ import {
   sanitizePublicAccount,
   upsertAccount,
   verifyPassword,
+  type OtpPurpose,
   type ServerAccountRecord,
 } from './securityStore.ts';
 import {
@@ -41,10 +47,12 @@ import {
   sleep,
 } from './securityMiddleware.ts';
 import {
-  getConfiguredFirebaseProjectId,
-  isFirebaseVerifierConfigured,
-  verifyFirebaseIdToken,
-} from './firebaseAuthVerifier.ts';
+  getSupabaseAuthClientStatus,
+  isSupabaseAuthVerifierConfigured,
+  revokeSupabaseSessionsGlobal,
+  verifySupabaseAccessToken,
+  verifySupabaseEmailOtp,
+} from './supabaseAuthVerifier.ts';
 import {
   getSupabaseStatus,
   logSecurityEventToSupabase,
@@ -52,6 +60,7 @@ import {
   upsertProfileInSupabase,
   upsertSessionInSupabase,
 } from './supabaseClient.ts';
+import { isTurnstileConfigured, verifyTurnstileToken } from './turnstile.ts';
 import type { Express } from 'express';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -139,7 +148,7 @@ function syncSessionBestEffort(session: {
   userId: string;
   role: 'client' | 'admin';
   tokenHash: string;
-  authProvider: 'local' | 'firebase';
+  authProvider: 'local' | 'supabase';
   ipMasked: string;
   userAgentSummary: string;
   expiresAt: string;
@@ -231,10 +240,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   app.get('/api/auth/status', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      firebaseConfigured: isFirebaseVerifierConfigured(),
+      supabaseAuthConfigured: isSupabaseAuthVerifierConfigured(),
       supabaseConfigured: getSupabaseStatus().configured,
       demoAuthEnabled: isDemoAuthAllowed(),
       trustProxyEnabled: isTrustedProxyEnabled(),
+      turnstileEnabled: isTurnstileConfigured(),
+      otpPolicy: {
+        codeDigits: OTP_POLICY.codeDigits,
+        ttlSeconds: OTP_POLICY.ttlSeconds,
+        resendCooldownSeconds: OTP_POLICY.resendCooldownSeconds,
+        windowSeconds: Math.round(OTP_POLICY.windowMs / 1000),
+        maxEmailSends: OTP_POLICY.maxEmailSends,
+        maxIpSends: OTP_POLICY.maxIpSends,
+        maxVerifyAttempts: OTP_POLICY.maxVerifyAttempts,
+      },
       adminSetupRequired: !getEnvAdminPassword() && !isAdminClaimed() && !isDemoAuthAllowed(),
     });
   });
@@ -284,25 +303,29 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
   });
 
-  // Server-verified Firebase Google Sign-In (RS256 JWKS verification + HttpOnly session issuance)
-  app.post('/api/auth/firebase', requireSafeOriginHeader, loginLimiter, async (req: Request, res: Response) => {
+  // Server-verified Supabase Auth token exchange (email/password & Google OAuth PKCE -> HttpOnly session)
+  app.post('/api/auth/supabase', requireSafeOriginHeader, loginLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
-    if (!isFirebaseVerifierConfigured()) {
+    if (!isSupabaseAuthVerifierConfigured()) {
       res.status(503).json({
-        error: 'La connexion Google via Firebase n’est pas encore configurée sur ce serveur.',
+        error: 'Supabase Auth n’est pas encore configuré sur ce serveur.',
       });
       return;
     }
 
-    const { idToken } = (req.body || {}) as { idToken?: unknown };
-    if (typeof idToken !== 'string' || idToken.trim().length < 50 || idToken.length > 4096) {
-      res.status(400).json({ error: 'Jeton d’authentification Google invalide.' });
+    const { accessToken, rememberMe } = (req.body || {}) as {
+      accessToken?: unknown;
+      rememberMe?: unknown;
+    };
+    const isRemembered = rememberMe === true;
+    if (typeof accessToken !== 'string' || accessToken.trim().length < 40 || accessToken.length > 4096) {
+      res.status(400).json({ error: 'Jeton d’authentification Supabase invalide.' });
       return;
     }
 
-    const verified = await verifyFirebaseIdToken(idToken.trim());
+    const verified = await verifySupabaseAccessToken(accessToken.trim());
     if (!verified.ok) {
-      const { score } = addRiskSignal(ip, 15, `firebase_auth_failed:${verified.reason}`);
+      const { score } = addRiskSignal(ip, 15, `supabase_auth_failed:${verified.reason}`);
       recordSecurityEvent({
         eventType: 'auth_token_invalid',
         ip,
@@ -310,19 +333,19 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         method: req.method,
         riskScore: score,
         decision: 'denied',
-        reason: `Connexion Google refusée : jeton Firebase rejeté (${verified.reason}).`,
+        reason: `Connexion refusée : jeton Supabase rejeté (${verified.reason}).`,
       });
-      res.status(401).json({ error: 'Vérification Google impossible ou session expirée.' });
+      res.status(401).json({ error: 'Vérification Supabase impossible ou session expirée.' });
       return;
     }
 
-    const fb = verified.payload;
-    const cleanEmail = (fb.email || '').trim().toLowerCase();
+    const sb = verified.payload;
+    const cleanEmail = (sb.email || '').trim().toLowerCase();
     if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
-      res.status(400).json({ error: 'Aucune adresse e-mail valide n’a été fournie par Google.' });
+      res.status(400).json({ error: 'Aucune adresse e-mail valide n’a été fournie.' });
       return;
     }
-    if (!fb.emailVerified) {
+    if (!sb.emailVerified) {
       recordSecurityEvent({
         eventType: 'access_denied',
         userEmail: cleanEmail,
@@ -331,7 +354,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         method: req.method,
         riskScore: 15,
         decision: 'denied',
-        reason: 'Connexion Firebase refusée : adresse e-mail non vérifiée.',
+        reason: 'Connexion Supabase refusée : adresse e-mail non vérifiée.',
       });
       res.status(403).json({
         code: 'EMAIL_NOT_VERIFIED',
@@ -341,17 +364,17 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     }
 
     const now = new Date().toISOString();
-    let account = findAccountByFirebaseUid(fb.uid);
+    let account = findAccountBySupabaseUid(sb.uid);
     let isNewAccount = false;
 
     if (!account) {
       const existingByEmail = findAccountByEmail(cleanEmail);
       if (existingByEmail) {
-        // Safe account linking because Google/Firebase asserted email_verified === true;
+        // Safe account linking because Supabase asserted email_confirmed_at !== null;
         // existing server role is preserved and NEVER escalated.
         account = {
           ...existingByEmail,
-          firebaseUid: fb.uid,
+          supabaseUid: sb.uid,
           emailVerified: true,
           updatedAt: now,
           lastActiveAt: now,
@@ -359,23 +382,23 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         upsertAccount(account);
       } else {
         isNewAccount = true;
-        const displayName = (fb.name || cleanEmail.split('@')[0] || 'Utilisateur').trim().slice(0, 80);
+        const displayName = (sb.name || cleanEmail.split('@')[0] || 'Utilisateur').trim().slice(0, 80);
         const rawHandle = displayName
           .toLowerCase()
           .normalize('NFD')
           .replace(/[\u0300-\u036f]/g, '')
           .replace(/[^a-z0-9]+/g, '.')
           .replace(/^\.+|\.+$/g, '');
-        // CRITICAL: Role strictly hardcoded to 'client' server-side
+        // CRITICAL: Role strictly hardcoded to 'client' server-side (never read from metadata)
         account = {
-          id: `user_g_${crypto.createHash('sha256').update(fb.uid).digest('hex').slice(0, 12)}`,
-          firebaseUid: fb.uid,
+          id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+          supabaseUid: sb.uid,
           name: displayName,
           handle: `@${rawHandle || 'client'}`,
           email: cleanEmail,
           role: 'client',
           status: 'active',
-          passwordHash: '', // External Google identity (cannot log in with empty local password)
+          passwordHash: '', // External Supabase identity (cannot log in with empty local password)
           emailVerified: true,
           createdAt: now,
           updatedAt: now,
@@ -403,7 +426,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         method: req.method,
         riskScore: 40,
         decision: 'denied',
-        reason: `Connexion Google refusée : compte ${account.status}.`,
+        reason: `Connexion Supabase refusée : compte ${account.status}.`,
       });
       res.status(403).json({
         error:
@@ -414,21 +437,33 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     }
 
     void upsertProfileInSupabase({
-      firebase_uid: fb.uid,
+      supabase_uid: sb.uid,
       email: account.email,
       display_name: account.name,
       role: account.role,
       status: account.status,
+      email_verified: true,
+      auth_provider: 'supabase',
     });
+
+    const sbTtlHours = isRemembered
+      ? account.role === 'admin'
+        ? 24
+        : 24 * 30
+      : account.role === 'admin'
+        ? 8
+        : 12;
 
     const { rawToken, session, isNewDevice } = createServerSession({
       userId: account.id,
       role: account.role,
-      authProvider: 'firebase',
+      authProvider: 'supabase',
       ip,
       userAgent: String(req.headers['user-agent'] || ''),
+      ttlHours: sbTtlHours,
     });
 
+    const providerLabel = sb.signInProvider === 'google' ? 'Google OAuth' : 'E-mail';
     const ev = recordSecurityEvent({
       eventType: isNewAccount
         ? 'auth_register_success'
@@ -443,8 +478,8 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       riskScore: isNewDevice && !isNewAccount ? 18 : 5,
       decision: 'allowed',
       reason: isNewAccount
-        ? 'Inscription via Google (Firebase Auth vérifié serveur).'
-        : 'Connexion via Google (Firebase Auth vérifié serveur).',
+        ? `Inscription via ${providerLabel} (Supabase Auth vérifié serveur).`
+        : `Connexion via ${providerLabel} (Supabase Auth vérifié serveur).`,
     });
     void logSecurityEventToSupabase({
       event_type: ev.eventType,
@@ -457,14 +492,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
 
     syncSessionBestEffort(session);
-    setSessionCookie(req, res, rawToken, session.expiresAt);
+    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: rawToken,
       sessionId: session.id,
       expiresAt: session.expiresAt,
       isNewAccount,
-      picture: fb.picture,
+      picture: sb.picture,
       user: sanitizePublicAccount(account),
     });
   });
@@ -535,10 +570,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   // Server-verified login (scrypt + constant-time comparison + anti-enumeration + rate limit)
   app.post('/api/auth/login', requireSafeOriginHeader, loginLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
-    const { email, password } = (req.body || {}) as {
+    const { email, password, rememberMe } = (req.body || {}) as {
       email?: unknown;
       password?: unknown;
+      rememberMe?: unknown;
     };
+    const isRemembered = rememberMe === true;
     const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     const cleanPass = typeof password === 'string' ? password : '';
 
@@ -640,12 +677,21 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
 
     clearAccountThrottle('login', cleanEmail);
     const ua = String(req.headers['user-agent'] || '');
+    const localTtlHours = isRemembered
+      ? account.role === 'admin'
+        ? 24
+        : 24 * 30
+      : account.role === 'admin'
+        ? 8
+        : 12;
+
     const { rawToken, session, isNewDevice } = createServerSession({
       userId: account.id,
       role: account.role,
       authProvider: 'local',
       ip,
       userAgent: ua,
+      ttlHours: localTtlHours,
     });
 
     account.lastActiveAt = new Date().toISOString();
@@ -667,7 +713,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
 
     syncSessionBestEffort(session);
-    setSessionCookie(req, res, rawToken, session.expiresAt);
+    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: rawToken,
@@ -750,11 +796,13 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     };
     upsertAccount(account);
     void upsertProfileInSupabase({
-      firebase_uid: account.firebaseUid || account.id,
+      supabase_uid: account.supabaseUid || null,
       email: account.email,
       display_name: account.name,
       role: 'client',
       status: 'active',
+      email_verified: false,
+      auth_provider: 'local',
     });
 
     // SECURITY: Do NOT issue any session token or HttpOnly cookie before email verification!
@@ -780,8 +828,250 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
   });
 
-  // Rate-limit & anti-bot guard for resending verification emails (anti-enumeration)
+  function parseOtpPurpose(raw: unknown): OtpPurpose | null {
+    return raw === 'signup' || raw === 'recovery' ? raw : null;
+  }
+
+  // Server-authoritative OTP cooldown & remaining sends lookup (survives reload / new browser)
+  app.post('/api/auth/otp/status', requireSafeOriginHeader, formGuardLimiter, (req: Request, res: Response) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const purpose = parseOtpPurpose(body.purpose);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!EMAIL_RE.test(email) || !purpose) {
+      res.status(400).json({ error: 'Paramètres invalides.' });
+      return;
+    }
+    const status = getOtpCooldownStatus(purpose, email);
+    const ipRisk = getIpRiskScore(getClientIp(req));
+    res.json({
+      ok: true,
+      cooldownSeconds: status.cooldownSeconds,
+      expiresInSeconds: status.expiresInSeconds,
+      remainingSends: status.remainingSends,
+      remainingAttempts: Math.max(0, OTP_POLICY.maxVerifyAttempts - status.attempts),
+      captchaRequired: isTurnstileConfigured() && ipRisk >= 30,
+    });
+  });
+
+  // Persistent OTP send guard (60s cooldown, 3/15min email, 5/15min IP, honeypot, optional Turnstile)
+  app.post('/api/auth/otp/request-guard', requireSafeOriginHeader, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const purpose = parseOtpPurpose(body.purpose);
+
+    if (!EMAIL_RE.test(email) || !purpose) {
+      res.status(400).json({ error: 'Veuillez saisir une adresse e-mail valide.' });
+      return;
+    }
+
+    const botCheck = evaluateFormBotRisk({
+      req,
+      formName: `otp_${purpose}`,
+      honeypotValue: body.website_url_hp,
+      challengeToken: body.challengeToken,
+      email,
+      requireChallenge: false,
+    });
+    if (botCheck.delayMs > 0) await sleep(botCheck.delayMs);
+    if (!botCheck.allowed) {
+      res.status(botCheck.decision === 'temp_blocked' ? 429 : 400).json({ error: botCheck.reason });
+      return;
+    }
+
+    // Verify Cloudflare Turnstile whenever secret is configured and token is supplied OR risk is elevated
+    const ipRisk = getIpRiskScore(ip);
+    const mustVerifyCaptcha = isTurnstileConfigured() && (ipRisk >= 25 || Boolean(body.turnstileToken));
+    if (mustVerifyCaptcha) {
+      const captcha = await verifyTurnstileToken(body.turnstileToken, ip);
+      if (!captcha.ok) {
+        addRiskSignal(ip, 15, 'captcha_failed');
+        recordSecurityEvent({
+          eventType: 'captcha_failed',
+          userEmail: email,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: Math.min(100, ipRisk + 15),
+          decision: 'challenged',
+          reason: `Vérification anti-robot échouée (${purpose}).`,
+        });
+        res.status(captcha.code === 'CAPTCHA_UNAVAILABLE' ? 503 : 400).json({
+          code: captcha.code || 'CAPTCHA_REQUIRED',
+          captchaRequired: true,
+          error: captcha.error,
+        });
+        return;
+      }
+    }
+
+    const reserve = checkAndReserveOtpSend({ purpose, email, ip });
+    if (!reserve.allowed) {
+      const evScore = Math.min(100, ipRisk + (reserve.code === 'COOLDOWN' ? 5 : 18));
+      addRiskSignal(ip, reserve.code === 'COOLDOWN' ? 3 : 12, `otp_limit:${reserve.code}`);
+      recordSecurityEvent({
+        eventType: 'otp_rate_limited',
+        userEmail: email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: evScore,
+        decision: 'temp_blocked',
+        reason: `Envoi de code limité (${purpose} : ${reserve.code}).`,
+      });
+      res.setHeader('Retry-After', String(reserve.retryAfterSeconds));
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(429).json({
+        code: reserve.code,
+        retryAfterSeconds: reserve.retryAfterSeconds,
+        error: reserve.error,
+        captchaRequired: isTurnstileConfigured() && evScore >= 25,
+      });
+      return;
+    }
+
+    recordSecurityEvent({
+      eventType: 'otp_requested',
+      userEmail: email,
+      ip,
+      endpoint: req.path,
+      method: req.method,
+      riskScore: 5,
+      decision: 'allowed',
+      reason: `Demande de code de vérification (${purpose}) autorisée (réponse neutre).`,
+    });
+
+    await sleep(180);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      cooldownSeconds: reserve.cooldownSeconds,
+      expiresInSeconds: reserve.expiresInSeconds,
+      remainingSends: reserve.remainingSends,
+      message:
+        purpose === 'recovery'
+          ? 'Si un compte est associé à cette adresse e-mail, un code de vérification à 6 chiffres vient d’être envoyé.'
+          : 'Un code de vérification à 6 chiffres a été envoyé à votre adresse e-mail.',
+    });
+  });
+
+  // Server-side 6-digit OTP verification proxy (enforces 5-min TTL, single-use, 5-attempt lockout, purpose binding)
+  app.post('/api/auth/otp/verify', requireSafeOriginHeader, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
+    const body = (req.body || {}) as Record<string, unknown>;
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const purpose = parseOtpPurpose(body.purpose);
+    const rawCode = typeof body.code === 'string' ? body.code.replace(/\s+/g, '') : '';
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!EMAIL_RE.test(email) || !purpose) {
+      res.status(400).json({ error: 'Paramètres de vérification invalides.' });
+      return;
+    }
+    if (!/^\d{6}$/.test(rawCode)) {
+      res.status(400).json({ code: 'OTP_INVALID', error: 'Code incorrect. Vérifiez votre saisie.' });
+      return;
+    }
+
+    // Check persistent TTL, consumed flag, attempts < 5, and IP verify limit
+    const allowedCheck = checkOtpVerifyAllowed({ purpose, email, ip });
+    if (!allowedCheck.allowed) {
+      const eventType =
+        allowedCheck.code === 'OTP_EXPIRED'
+          ? 'otp_expired'
+          : allowedCheck.code === 'OTP_IP_RATE_LIMIT' || allowedCheck.code === 'OTP_LOCKED'
+            ? 'otp_rate_limited'
+            : 'otp_failed';
+      recordSecurityEvent({
+        eventType,
+        userEmail: email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: allowedCheck.code === 'OTP_LOCKED' ? 35 : 15,
+        decision: allowedCheck.code === 'OTP_IP_RATE_LIMIT' ? 'temp_blocked' : 'denied',
+        reason: `Vérification refusée (${purpose} : ${allowedCheck.code}).`,
+      });
+      if (allowedCheck.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(allowedCheck.retryAfterSeconds));
+      }
+      const status =
+        allowedCheck.code === 'OTP_LOCKED' || allowedCheck.code === 'OTP_IP_RATE_LIMIT'
+          ? 429
+          : 400;
+      res.status(status).json({
+        code: allowedCheck.code,
+        error: allowedCheck.error,
+        retryAfterSeconds: allowedCheck.retryAfterSeconds,
+      });
+      return;
+    }
+
+    // Verify strictly against official Supabase Auth (never stores or logs the code)
+    const sbVerify = await verifySupabaseEmailOtp({ email, code: rawCode, purpose });
+    if (!sbVerify.ok) {
+      if (sbVerify.code === 'SUPABASE_UNAVAILABLE') {
+        res.status(503).json({ code: sbVerify.code, error: sbVerify.error });
+        return;
+      }
+      const outcome = recordOtpVerifyOutcome({ purpose, email, ip, success: false });
+      addRiskSignal(ip, outcome.locked ? 25 : 8, 'otp_verify_failed');
+      recordSecurityEvent({
+        eventType: sbVerify.code === 'OTP_EXPIRED' ? 'otp_expired' : 'otp_failed',
+        userEmail: email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: outcome.locked ? 40 : 15,
+        decision: outcome.locked ? 'temp_blocked' : 'denied',
+        reason: outcome.locked
+          ? `Code invalidé après ${OTP_POLICY.maxVerifyAttempts} tentatives incorrectes (${purpose}).`
+          : `Tentative de vérification échouée (${purpose}).`,
+      });
+      await sleep(220 + outcome.attempts * 150);
+      if (outcome.locked) {
+        res.status(429).json({
+          code: 'OTP_LOCKED',
+          remainingAttempts: 0,
+          error: 'Trop de tentatives. Veuillez recommencer.',
+        });
+        return;
+      }
+      res.status(400).json({
+        code: sbVerify.code,
+        remainingAttempts: Math.max(0, OTP_POLICY.maxVerifyAttempts - outcome.attempts),
+        error: sbVerify.error,
+      });
+      return;
+    }
+
+    // Mark code consumed (single-use) immediately in persistent store
+    recordOtpVerifyOutcome({ purpose, email, ip, success: true });
+    recordSecurityEvent({
+      eventType: 'otp_verified',
+      userId: sbVerify.uid,
+      userEmail: email,
+      ip,
+      endpoint: req.path,
+      method: req.method,
+      riskScore: 0,
+      decision: 'allowed',
+      reason: `Vérification réussie (${purpose}).`,
+    });
+
+    res.json({
+      ok: true,
+      purpose,
+      message: 'Vérification réussie.',
+      accessToken: sbVerify.accessToken,
+      refreshToken: sbVerify.refreshToken,
+    });
+  });
+
+  // Rate-limit & anti-bot guard for resending verification emails (anti-enumeration, persistent 60s + 3/15m + 5/15m IP)
   app.post('/api/auth/verification-resend-check', requireSafeOriginHeader, resendVerifyLimiter, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const botCheck = evaluateFormBotRisk({
@@ -801,34 +1091,40 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       res.status(400).json({ error: 'Veuillez saisir une adresse e-mail valide.' });
       return;
     }
-    const acctLimit = checkAccountThrottle('verify_resend', email, 3, 15 * 60_000);
-    if (!acctLimit.allowed) {
-      res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+    const reserve = checkAndReserveOtpSend({ purpose: 'signup', email, ip });
+    if (!reserve.allowed) {
+      res.setHeader('Retry-After', String(reserve.retryAfterSeconds));
       res.status(429).json({
-        error: 'Limite de renvoi atteinte. Patientez quelques minutes avant de demander un nouvel e-mail.',
+        code: reserve.code,
+        retryAfterSeconds: reserve.retryAfterSeconds,
+        error: reserve.error,
       });
       return;
     }
     recordSecurityEvent({
-      eventType: 'auth_login_success',
+      eventType: 'otp_requested',
       userEmail: email,
-      ip: getClientIp(req),
+      ip,
       endpoint: req.path,
       method: req.method,
       riskScore: 5,
       decision: 'allowed',
-      reason: 'Demande de renvoi d’e-mail de vérification autorisée (réponse générique).',
+      reason: 'Demande de renvoi de vérification autorisée (réponse générique).',
     });
     await sleep(180);
     res.json({
       ok: true,
+      cooldownSeconds: reserve.cooldownSeconds,
+      expiresInSeconds: reserve.expiresInSeconds,
+      remainingSends: reserve.remainingSends,
       message:
-        'Si un compte non vérifié existe pour cette adresse, un nouvel e-mail de confirmation peut être envoyé.',
+        'Si un compte non vérifié existe pour cette adresse, un nouveau code de vérification peut être envoyé.',
     });
   });
 
-  // Password reset request (anti-enumeration + honeypot + IP & per-account rate limit)
+  // Password reset request (anti-enumeration + honeypot + persistent 60s + 3/15m email + 5/15m IP + optional Turnstile)
   app.post('/api/auth/forgot-password', requireSafeOriginHeader, forgotLimiter, async (req: Request, res: Response) => {
+    const ip = getClientIp(req);
     const body = (req.body || {}) as Record<string, unknown>;
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const botCheck = evaluateFormBotRisk({
@@ -850,11 +1146,48 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    const acctLimit = checkAccountThrottle('reset', email, 3, 30 * 60_000);
-    if (!acctLimit.allowed) {
-      res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
+    const ipRisk = getIpRiskScore(ip);
+    if (isTurnstileConfigured() && (ipRisk >= 25 || Boolean(body.turnstileToken))) {
+      const captcha = await verifyTurnstileToken(body.turnstileToken, ip);
+      if (!captcha.ok) {
+        addRiskSignal(ip, 15, 'captcha_failed');
+        recordSecurityEvent({
+          eventType: 'captcha_failed',
+          userEmail: email,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: Math.min(100, ipRisk + 15),
+          decision: 'challenged',
+          reason: 'Vérification anti-robot échouée (récupération mot de passe).',
+        });
+        res.status(captcha.code === 'CAPTCHA_UNAVAILABLE' ? 503 : 400).json({
+          code: captcha.code || 'CAPTCHA_REQUIRED',
+          captchaRequired: true,
+          error: captcha.error,
+        });
+        return;
+      }
+    }
+
+    const reserve = checkAndReserveOtpSend({ purpose: 'recovery', email, ip });
+    if (!reserve.allowed) {
+      recordSecurityEvent({
+        eventType: 'otp_rate_limited',
+        userEmail: email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: Math.min(100, ipRisk + 12),
+        decision: 'temp_blocked',
+        reason: `Demande de récupération limitée (${reserve.code}).`,
+      });
+      res.setHeader('Retry-After', String(reserve.retryAfterSeconds));
       res.status(429).json({
-        error: 'Trop de demandes de réinitialisation pour cette adresse. Patientez avant de réessayer.',
+        code: reserve.code,
+        retryAfterSeconds: reserve.retryAfterSeconds,
+        error: reserve.error,
+        captchaRequired: isTurnstileConfigured() && ipRisk + 12 >= 25,
       });
       return;
     }
@@ -862,20 +1195,23 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     recordSecurityEvent({
       eventType: 'auth_password_reset_request',
       userEmail: email,
-      ip: getClientIp(req),
+      ip,
       endpoint: req.path,
       method: req.method,
       riskScore: 10,
       decision: 'allowed',
-      reason: 'Demande de réinitialisation reçue (réponse générique anti-énumération).',
+      reason: 'Demande de récupération reçue (réponse générique anti-énumération).',
     });
 
     await sleep(220);
     // Identical message whether account exists or not!
     res.json({
       ok: true,
+      cooldownSeconds: reserve.cooldownSeconds,
+      expiresInSeconds: reserve.expiresInSeconds,
+      remainingSends: reserve.remainingSends,
       message:
-        'Si un compte est associé à cette adresse e-mail, les instructions de réinitialisation ont été préparées.',
+        'Si un compte est associé à cette adresse e-mail, un code de vérification à 6 chiffres a été envoyé.',
     });
   });
 
@@ -928,7 +1264,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   app.post('/api/auth/refresh', requireSafeOriginHeader, requireAuth, (req: Request, res: Response) => {
     const ctx = req.authCtx!;
     if (ctx.authProvider !== 'local' || !ctx.account) {
-      res.status(400).json({ error: 'Le renouvellement de jeton est géré par Firebase Authentication.' });
+      res.status(400).json({ error: 'Le renouvellement de jeton est géré par Supabase Auth.' });
       return;
     }
     if (ctx.account.status !== 'active' || isEntityBlocked('user', ctx.account.id)) {
@@ -982,9 +1318,16 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   });
 
   // Revoke all sessions of the authenticated user (compromised account recovery)
-  app.post('/api/auth/revoke-all', requireSafeOriginHeader, requireAuth, (req: Request, res: Response) => {
+  app.post('/api/auth/revoke-all', requireSafeOriginHeader, requireAuth, async (req: Request, res: Response) => {
     const ctx = req.authCtx!;
     const count = revokeAllSessionsForUser(ctx.userId, 'Révocation globale demandée par le titulaire');
+    if (ctx.account?.supabaseUid) {
+      revokeAllSessionsForUser(ctx.account.supabaseUid, 'Révocation globale demandée par le titulaire');
+    }
+    const { supabaseAccessToken } = (req.body || {}) as { supabaseAccessToken?: unknown };
+    if (typeof supabaseAccessToken === 'string' && supabaseAccessToken.length > 40) {
+      await revokeSupabaseSessionsGlobal(supabaseAccessToken);
+    }
     clearSessionCookie(req, res);
     recordSecurityEvent({
       eventType: 'auth_session_revoked',
@@ -1008,7 +1351,10 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       newPassword?: unknown;
     };
     if (ctx.authProvider !== 'local' || !ctx.account) {
-      res.status(400).json({ error: 'Modifiez votre mot de passe depuis Firebase Authentication.' });
+      res.status(400).json({
+        code: 'SUPABASE_MANAGED',
+        error: 'Modifiez votre mot de passe via la session Supabase Auth sécurisée.',
+      });
       return;
     }
     const cur = typeof currentPassword === 'string' ? currentPassword : '';
@@ -1079,10 +1425,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       integrations: {
-        firebaseAuth: {
-          configured: isFirebaseVerifierConfigured(),
-          projectIdConfigured: Boolean(getConfiguredFirebaseProjectId()),
-        },
+        supabaseAuth: getSupabaseAuthClientStatus(),
         supabase: getSupabaseStatus(),
         demoAuthEnabled: isDemoAuthAllowed(),
         envAdminPasswordSet: Boolean(getEnvAdminPassword()),

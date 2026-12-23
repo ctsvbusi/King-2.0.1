@@ -202,7 +202,7 @@ export interface ServerDiagnostics {
     writable: boolean;
     durable: boolean;
     cloudStorageConfigured: boolean;
-    firebaseConfigured: boolean;
+    supabaseAuthConfigured: boolean;
     totalBuilds: number;
     publishedProjects: number;
     totalBytes: number;
@@ -848,7 +848,7 @@ export interface SecuritySessionView {
   id: string;
   userId: string;
   role: 'client' | 'admin';
-  authProvider: 'local' | 'firebase';
+  authProvider: 'local' | 'supabase';
   ipMasked: string;
   userAgent: string;
   createdAt: string;
@@ -877,8 +877,13 @@ export interface SecurityBlockView {
 
 export interface SecurityOverviewPayload {
   integrations: {
-    firebaseAuth: { configured: boolean; projectIdConfigured: boolean };
-    supabase: { configured: boolean; urlPresent: boolean; serviceRolePresent: boolean };
+    supabaseAuth: {
+      configured: boolean;
+      hasUrl: boolean;
+      hasPublicKey: boolean;
+      hasServiceRoleKey: boolean;
+    };
+    supabase: { configured: boolean; urlPresent?: boolean; serviceRolePresent?: boolean };
     demoAuthEnabled: boolean;
     envAdminPasswordSet: boolean;
   };
@@ -896,11 +901,23 @@ export interface SecurityOverviewPayload {
   accounts: ServerPublicUser[];
 }
 
+export interface OtpPolicySummary {
+  codeDigits: number;
+  ttlSeconds: number;
+  resendCooldownSeconds: number;
+  windowSeconds: number;
+  maxEmailSends: number;
+  maxIpSends: number;
+  maxVerifyAttempts: number;
+}
+
 export interface ServerAuthStatus {
-  firebaseConfigured: boolean;
+  supabaseAuthConfigured: boolean;
   supabaseConfigured: boolean;
   demoAuthEnabled: boolean;
   trustProxyEnabled?: boolean;
+  turnstileEnabled?: boolean;
+  otpPolicy?: OtpPolicySummary;
   adminSetupRequired: boolean;
 }
 
@@ -913,7 +930,7 @@ export async function fetchAuthStatus(): Promise<ServerAuthStatus> {
     });
     if (!res.ok) {
       return {
-        firebaseConfigured: false,
+        supabaseAuthConfigured: false,
         supabaseConfigured: false,
         demoAuthEnabled: false,
         adminSetupRequired: false,
@@ -922,7 +939,7 @@ export async function fetchAuthStatus(): Promise<ServerAuthStatus> {
     return (await res.json()) as ServerAuthStatus;
   } catch {
     return {
-      firebaseConfigured: false,
+      supabaseAuthConfigured: false,
       supabaseConfigured: false,
       demoAuthEnabled: false,
       adminSetupRequired: false,
@@ -931,7 +948,7 @@ export async function fetchAuthStatus(): Promise<ServerAuthStatus> {
 }
 
 export async function serverCheckSession(): Promise<
-  { ok: true; user: ServerPublicUser; authProvider: 'local' | 'firebase'; sessionId?: string } | { ok: false; status: number }
+  { ok: true; user: ServerPublicUser; authProvider: 'local' | 'supabase'; sessionId?: string } | { ok: false; status: number }
 > {
   try {
     const res = await fetch('/api/auth/me', {
@@ -945,7 +962,7 @@ export async function serverCheckSession(): Promise<
     }
     const data = (await res.json()) as {
       user?: ServerPublicUser;
-      authProvider?: 'local' | 'firebase';
+      authProvider?: 'local' | 'supabase';
       sessionId?: string;
     };
     if (!data.user) {
@@ -1002,18 +1019,19 @@ export async function serverDemoLogin(
   }
 }
 
-export async function serverFirebaseGoogleLogin(
-  idToken: string,
+export async function serverSupabaseLogin(
+  accessToken: string,
+  rememberMe?: boolean,
 ): Promise<
   | { ok: true; data: ServerAuthResponse & { picture?: string; isNewAccount?: boolean } }
   | { ok: false; code?: string; error: string }
 > {
   try {
-    const res = await fetch('/api/auth/firebase', {
+    const res = await fetch('/api/auth/supabase', {
       method: 'POST',
       headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'same-origin',
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({ accessToken, rememberMe: rememberMe === true }),
     });
     const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
       picture?: string;
@@ -1025,7 +1043,7 @@ export async function serverFirebaseGoogleLogin(
       return {
         ok: false,
         code: data.code,
-        error: data.error || 'Connexion Google refusée par le serveur.',
+        error: data.error || 'Connexion refusée par le serveur.',
       };
     }
     if (data.token) setApiAuthToken(data.token);
@@ -1098,6 +1116,7 @@ export async function verifyFormSubmissionGuard(input: {
 export async function serverLogin(
   email: string,
   password: string,
+  rememberMe?: boolean,
 ): Promise<
   { ok: true; data: ServerAuthResponse } | { ok: false; code?: string; error: string }
 > {
@@ -1106,7 +1125,7 @@ export async function serverLogin(
       method: 'POST',
       headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'same-origin',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, rememberMe: rememberMe === true }),
     });
     const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
       code?: string;
@@ -1126,11 +1145,173 @@ export async function serverLogin(
   }
 }
 
+export type OtpPurpose = 'signup' | 'recovery';
+
+export interface ServerOtpStatus {
+  ok: boolean;
+  cooldownSeconds: number;
+  expiresInSeconds: number;
+  remainingSends: number;
+  remainingAttempts: number;
+  captchaRequired: boolean;
+}
+
+export async function fetchOtpStatus(
+  email: string,
+  purpose: OtpPurpose,
+): Promise<ServerOtpStatus | null> {
+  try {
+    const res = await fetch('/api/auth/otp/status', {
+      method: 'POST',
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({ email, purpose }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as ServerOtpStatus;
+  } catch {
+    return null;
+  }
+}
+
+export async function serverOtpRequestGuard(input: {
+  email: string;
+  purpose: OtpPurpose;
+  website_url_hp?: string;
+  challengeToken?: string | null;
+  turnstileToken?: string | null;
+}): Promise<
+  | {
+      ok: true;
+      cooldownSeconds: number;
+      expiresInSeconds: number;
+      remainingSends: number;
+      message: string;
+    }
+  | {
+      ok: false;
+      code?: string;
+      retryAfterSeconds?: number;
+      captchaRequired?: boolean;
+      error: string;
+    }
+> {
+  try {
+    const res = await fetch('/api/auth/otp/request-guard', {
+      method: 'POST',
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'same-origin',
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      code?: string;
+      retryAfterSeconds?: number;
+      cooldownSeconds?: number;
+      expiresInSeconds?: number;
+      remainingSends?: number;
+      captchaRequired?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: data.code,
+        retryAfterSeconds: data.retryAfterSeconds,
+        captchaRequired: Boolean(data.captchaRequired),
+        error: data.error || 'Trop de demandes. Patientez quelques instants.',
+      };
+    }
+    return {
+      ok: true,
+      cooldownSeconds: data.cooldownSeconds ?? 60,
+      expiresInSeconds: data.expiresInSeconds ?? 300,
+      remainingSends: data.remainingSends ?? 0,
+      message:
+        data.message ||
+        'Un code de vérification à 6 chiffres a été envoyé à votre adresse e-mail.',
+    };
+  } catch {
+    return { ok: false, error: 'Serveur inaccessible. Vérifiez votre connexion.' };
+  }
+}
+
+export async function serverOtpVerify(input: {
+  email: string;
+  purpose: OtpPurpose;
+  code: string;
+}): Promise<
+  | {
+      ok: true;
+      purpose: OtpPurpose;
+      message: string;
+      accessToken?: string;
+      refreshToken?: string;
+    }
+  | {
+      ok: false;
+      code?: string;
+      remainingAttempts?: number;
+      retryAfterSeconds?: number;
+      error: string;
+    }
+> {
+  try {
+    const res = await fetch('/api/auth/otp/verify', {
+      method: 'POST',
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'same-origin',
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      purpose?: OtpPurpose;
+      message?: string;
+      accessToken?: string;
+      refreshToken?: string;
+      code?: string;
+      remainingAttempts?: number;
+      retryAfterSeconds?: number;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: data.code,
+        remainingAttempts: data.remainingAttempts,
+        retryAfterSeconds: data.retryAfterSeconds,
+        error: data.error || 'Code incorrect. Vérifiez votre saisie.',
+      };
+    }
+    return {
+      ok: true,
+      purpose: data.purpose || input.purpose,
+      message: data.message || 'Vérification réussie.',
+      accessToken: data.accessToken,
+      refreshToken: data.refreshToken,
+    };
+  } catch {
+    return { ok: false, error: 'Serveur inaccessible. Vérifiez votre connexion.' };
+  }
+}
+
 export async function serverCheckVerificationResendGuard(input: {
   email: string;
   website_url_hp?: string;
   challengeToken?: string | null;
-}): Promise<{ ok: boolean; message?: string; error?: string }> {
+  turnstileToken?: string | null;
+}): Promise<{
+  ok: boolean;
+  code?: string;
+  retryAfterSeconds?: number;
+  cooldownSeconds?: number;
+  expiresInSeconds?: number;
+  remainingSends?: number;
+  message?: string;
+  error?: string;
+}> {
   try {
     const res = await fetch('/api/auth/verification-resend-check', {
       method: 'POST',
@@ -1140,26 +1321,45 @@ export async function serverCheckVerificationResendGuard(input: {
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      code?: string;
+      retryAfterSeconds?: number;
+      cooldownSeconds?: number;
+      expiresInSeconds?: number;
+      remainingSends?: number;
       message?: string;
       error?: string;
     };
     if (!res.ok) {
-      return { ok: false, error: data.error || 'Limite de renvoi atteinte.' };
+      return {
+        ok: false,
+        code: data.code,
+        retryAfterSeconds: data.retryAfterSeconds,
+        error: data.error || 'Limite de renvoi atteinte.',
+      };
     }
-    return { ok: true, message: data.message };
+    return {
+      ok: true,
+      cooldownSeconds: data.cooldownSeconds,
+      expiresInSeconds: data.expiresInSeconds,
+      remainingSends: data.remainingSends,
+      message: data.message,
+    };
   } catch {
-    return { ok: true };
+    return { ok: false, error: 'Serveur inaccessible. Vérifiez votre connexion.' };
   }
 }
 
-export async function serverRevokeAllMySessions(): Promise<
-  { ok: true; revokedCount: number } | { ok: false; error: string }
-> {
+export async function serverRevokeAllMySessions(
+  supabaseAccessToken?: string | null,
+): Promise<{ ok: true; revokedCount: number } | { ok: false; error: string }> {
   try {
     const res = await fetch('/api/auth/revoke-all', {
       method: 'POST',
-      headers: getApiAuthHeaders(),
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'same-origin',
+      body: JSON.stringify(
+        supabaseAccessToken ? { supabaseAccessToken } : {},
+      ),
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
@@ -1180,7 +1380,18 @@ export async function serverForgotPassword(input: {
   email: string;
   website_url_hp?: string;
   challengeToken?: string | null;
-}): Promise<{ ok: boolean; message?: string; error?: string }> {
+  turnstileToken?: string | null;
+}): Promise<{
+  ok: boolean;
+  code?: string;
+  retryAfterSeconds?: number;
+  cooldownSeconds?: number;
+  expiresInSeconds?: number;
+  remainingSends?: number;
+  captchaRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
   try {
     const res = await fetch('/api/auth/forgot-password', {
       method: 'POST',
@@ -1190,17 +1401,32 @@ export async function serverForgotPassword(input: {
     });
     const data = (await res.json().catch(() => ({}))) as {
       ok?: boolean;
+      code?: string;
+      retryAfterSeconds?: number;
+      cooldownSeconds?: number;
+      expiresInSeconds?: number;
+      remainingSends?: number;
+      captchaRequired?: boolean;
       message?: string;
       error?: string;
     };
     if (!res.ok) {
-      return { ok: false, error: data.error || 'Demande impossible pour le moment.' };
+      return {
+        ok: false,
+        code: data.code,
+        retryAfterSeconds: data.retryAfterSeconds,
+        captchaRequired: Boolean(data.captchaRequired),
+        error: data.error || 'Demande impossible pour le moment.',
+      };
     }
     return {
       ok: true,
+      cooldownSeconds: data.cooldownSeconds,
+      expiresInSeconds: data.expiresInSeconds,
+      remainingSends: data.remainingSends,
       message:
         data.message ||
-        'Si un compte est associé à cette adresse e-mail, les instructions ont été préparées.',
+        'Si un compte est associé à cette adresse e-mail, un code de vérification à 6 chiffres a été envoyé.',
     };
   } catch {
     return { ok: false, error: 'Serveur inaccessible.' };
@@ -1224,7 +1450,7 @@ export async function serverLogout(): Promise<void> {
 export async function serverChangePassword(
   currentPassword: string,
   newPassword: string,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; code?: string; error?: string }> {
   try {
     const res = await fetch('/api/auth/change-password', {
       method: 'POST',
@@ -1232,9 +1458,17 @@ export async function serverChangePassword(
       credentials: 'same-origin',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
-    const data = (await res.json().catch(() => ({}))) as { token?: string; error?: string };
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+      code?: string;
+      error?: string;
+    };
     if (!res.ok) {
-      return { ok: false, error: data.error || 'Impossible de modifier le mot de passe.' };
+      return {
+        ok: false,
+        code: data.code,
+        error: data.error || 'Impossible de modifier le mot de passe.',
+      };
     }
     if (data.token) {
       setApiAuthToken(data.token);

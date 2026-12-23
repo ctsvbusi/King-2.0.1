@@ -29,6 +29,12 @@ export type SecurityEventType =
   | 'auth_session_revoked'
   | 'auth_unusual_login'
   | 'auth_admin_claim'
+  | 'otp_requested'
+  | 'otp_verified'
+  | 'otp_failed'
+  | 'otp_expired'
+  | 'otp_rate_limited'
+  | 'captcha_failed'
   | 'access_denied'
   | 'private_data_probe'
   | 'honeypot_triggered'
@@ -59,6 +65,8 @@ export interface SecurityEventRecord {
 
 export interface ServerAccountRecord {
   id: string;
+  supabaseUid?: string;
+  /** Legacy historical correlation only — never used for active authentication */
   firebaseUid?: string;
   name: string;
   handle: string;
@@ -79,7 +87,7 @@ export interface ServerSessionRecord {
   userId: string;
   role: 'client' | 'admin';
   tokenHash: string; // SHA-256 hex of opaque bearer token (never raw token!)
-  authProvider: 'local' | 'firebase';
+  authProvider: 'local' | 'supabase';
   ipMasked: string;
   userAgentSummary: string;
   deviceFingerprint: string;
@@ -107,6 +115,24 @@ export interface BlockedEntityRecord {
   liftedBy?: string;
 }
 
+export type OtpPurpose = 'signup' | 'recovery';
+
+interface OtpEmailGuardRecord {
+  sendTimestamps: number[];
+  lastSentAt: number;
+  activeExpiresAt: number;
+  attempts: number;
+  consumed: boolean;
+  generation: number;
+  updatedAt: number;
+}
+
+interface OtpIpGuardRecord {
+  sendTimestamps: number[];
+  verifyTimestamps: number[];
+  updatedAt: number;
+}
+
 interface SecurityStoreData {
   version: number;
   adminClaimed: boolean;
@@ -114,12 +140,14 @@ interface SecurityStoreData {
   sessions: ServerSessionRecord[];
   events: SecurityEventRecord[];
   blocks: BlockedEntityRecord[];
-  userTokenRevokedBefore: Record<string, number>; // userId/firebaseUid -> unix epoch seconds
+  userTokenRevokedBefore: Record<string, number>; // userId/supabaseUid -> unix epoch seconds
   ipRiskMemory: Record<string, { score: number; updatedAt: string; signals: string[] }>;
+  otpEmailGuards: Record<string, OtpEmailGuardRecord>; // hashed(purpose:email) -> guard metadata (NO plaintext email/OTP)
+  otpIpGuards: Record<string, OtpIpGuardRecord>; // hashed(purpose:ip) -> send/verify timestamps
 }
 
 const DEFAULT_STORE: SecurityStoreData = {
-  version: 1,
+  version: 2,
   adminClaimed: false,
   accounts: [],
   sessions: [],
@@ -127,6 +155,8 @@ const DEFAULT_STORE: SecurityStoreData = {
   blocks: [],
   userTokenRevokedBefore: {},
   ipRiskMemory: {},
+  otpEmailGuards: {},
+  otpIpGuards: {},
 };
 
 let inMemoryCache: SecurityStoreData | null = null;
@@ -141,7 +171,7 @@ function readStore(): SecurityStoreData {
     const raw = fs.readFileSync(SECURITY_STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<SecurityStoreData>;
     inMemoryCache = {
-      version: 1,
+      version: 2,
       adminClaimed: Boolean(parsed.adminClaimed),
       accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
       sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
@@ -153,6 +183,12 @@ function readStore(): SecurityStoreData {
           : {},
       ipRiskMemory:
         parsed.ipRiskMemory && typeof parsed.ipRiskMemory === 'object' ? parsed.ipRiskMemory : {},
+      otpEmailGuards:
+        parsed.otpEmailGuards && typeof parsed.otpEmailGuards === 'object'
+          ? parsed.otpEmailGuards
+          : {},
+      otpIpGuards:
+        parsed.otpIpGuards && typeof parsed.otpIpGuards === 'object' ? parsed.otpIpGuards : {},
     };
     return inMemoryCache;
   } catch {
@@ -237,7 +273,7 @@ export function riskLevelFromScore(score: number): SecurityRiskLevel {
 
 // ---------- Events (never logs passwords, full tokens, or secrets) ----------
 
-const FORBIDDEN_META_KEYS = /pass|secret|token|key|auth|cookie|credential/i;
+const FORBIDDEN_META_KEYS = /pass|secret|token|key|auth|cookie|credential|otp|code|recovery/i;
 
 export function recordSecurityEvent(input: {
   eventType: SecurityEventType;
@@ -365,6 +401,10 @@ export function findAccountById(id: string): ServerAccountRecord | null {
   return readStore().accounts.find((a) => a.id === id) ?? null;
 }
 
+export function findAccountBySupabaseUid(uid: string): ServerAccountRecord | null {
+  return readStore().accounts.find((a) => a.supabaseUid === uid) ?? null;
+}
+
 export function findAccountByFirebaseUid(uid: string): ServerAccountRecord | null {
   return readStore().accounts.find((a) => a.firebaseUid === uid) ?? null;
 }
@@ -399,7 +439,7 @@ export function sanitizePublicAccount(
 export function createServerSession(input: {
   userId: string;
   role: 'client' | 'admin';
-  authProvider: 'local' | 'firebase';
+  authProvider: 'local' | 'supabase';
   ip: string;
   userAgent: string;
   ttlHours?: number;
@@ -618,3 +658,309 @@ export function listBlockRecords(): BlockedEntityRecord[] {
 export function hashIpKey(ip: string): string {
   return `ip_${sha256Hex(ip || 'unknown').slice(0, 24)}`;
 }
+
+// ---------- Persistent OTP Guards (survives restarts; zero plaintext OTP/email/IP stored) ----------
+
+export const OTP_POLICY = {
+  codeDigits: 6,
+  ttlMs: 5 * 60 * 1000, // 5 minutes
+  ttlSeconds: 5 * 60,
+  resendCooldownMs: 60 * 1000, // 60 seconds
+  resendCooldownSeconds: 60,
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  maxEmailSends: 3,
+  maxIpSends: 5,
+  maxVerifyAttempts: 5,
+  maxIpVerifyAttempts: 20,
+} as const;
+
+function otpEmailKey(purpose: OtpPurpose, email: string): string {
+  return `otpe_${sha256Hex(`${purpose}:${email.trim().toLowerCase()}`).slice(0, 28)}`;
+}
+
+function otpIpKey(purpose: OtpPurpose, ip: string): string {
+  return `otpi_${sha256Hex(`${purpose}:${ip || 'unknown'}`).slice(0, 28)}`;
+}
+
+function pruneOldOtpGuards(store: SecurityStoreData, now: number): void {
+  const maxAge = 60 * 60 * 1000; // keep records up to 1 hour
+  for (const [k, v] of Object.entries(store.otpEmailGuards)) {
+    if (!v || now - v.updatedAt > maxAge) delete store.otpEmailGuards[k];
+  }
+  for (const [k, v] of Object.entries(store.otpIpGuards)) {
+    if (!v || now - v.updatedAt > maxAge) delete store.otpIpGuards[k];
+  }
+}
+
+export function getOtpCooldownStatus(
+  purpose: OtpPurpose,
+  email: string,
+  now = Date.now(),
+): {
+  cooldownSeconds: number;
+  expiresInSeconds: number;
+  sendsInWindow: number;
+  remainingSends: number;
+  attempts: number;
+  consumed: boolean;
+} {
+  const store = readStore();
+  const key = otpEmailKey(purpose, email);
+  const rec = store.otpEmailGuards[key];
+  if (!rec) {
+    return {
+      cooldownSeconds: 0,
+      expiresInSeconds: 0,
+      sendsInWindow: 0,
+      remainingSends: OTP_POLICY.maxEmailSends,
+      attempts: 0,
+      consumed: false,
+    };
+  }
+  const activeSends = rec.sendTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+  const cooldownMs = Math.max(0, OTP_POLICY.resendCooldownMs - (now - rec.lastSentAt));
+  const expiresMs = rec.consumed ? 0 : Math.max(0, rec.activeExpiresAt - now);
+  return {
+    cooldownSeconds: Math.ceil(cooldownMs / 1000),
+    expiresInSeconds: Math.ceil(expiresMs / 1000),
+    sendsInWindow: activeSends.length,
+    remainingSends: Math.max(0, OTP_POLICY.maxEmailSends - activeSends.length),
+    attempts: rec.attempts,
+    consumed: rec.consumed,
+  };
+}
+
+export function checkAndReserveOtpSend(input: {
+  purpose: OtpPurpose;
+  email: string;
+  ip: string;
+  now?: number;
+}):
+  | {
+      allowed: true;
+      cooldownSeconds: number;
+      expiresInSeconds: number;
+      remainingSends: number;
+      generation: number;
+      expiresAtIso: string;
+    }
+  | {
+      allowed: false;
+      code: 'COOLDOWN' | 'EMAIL_RATE_LIMIT' | 'IP_RATE_LIMIT';
+      retryAfterSeconds: number;
+      error: string;
+    } {
+  const store = readStore();
+  const now = input.now ?? Date.now();
+  pruneOldOtpGuards(store, now);
+
+  const eKey = otpEmailKey(input.purpose, input.email);
+  const iKey = otpIpKey(input.purpose, input.ip);
+
+  const emailRec: OtpEmailGuardRecord = store.otpEmailGuards[eKey] ?? {
+    sendTimestamps: [],
+    lastSentAt: 0,
+    activeExpiresAt: 0,
+    attempts: 0,
+    consumed: false,
+    generation: 0,
+    updatedAt: now,
+  };
+  const ipRec: OtpIpGuardRecord = store.otpIpGuards[iKey] ?? {
+    sendTimestamps: [],
+    verifyTimestamps: [],
+    updatedAt: now,
+  };
+
+  emailRec.sendTimestamps = emailRec.sendTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+  ipRec.sendTimestamps = ipRec.sendTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+  ipRec.verifyTimestamps = ipRec.verifyTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+
+  // 1) Enforce 60s resend cooldown strictly on server
+  const cooldownRemainingMs = OTP_POLICY.resendCooldownMs - (now - emailRec.lastSentAt);
+  if (emailRec.lastSentAt > 0 && cooldownRemainingMs > 0) {
+    const retryAfterSeconds = Math.ceil(cooldownRemainingMs / 1000);
+    return {
+      allowed: false,
+      code: 'COOLDOWN',
+      retryAfterSeconds,
+      error: `Veuillez patienter ${retryAfterSeconds} seconde(s) avant de demander un nouveau code.`,
+    };
+  }
+
+  // 2) Enforce max 3 sends / 15 min per email
+  if (emailRec.sendTimestamps.length >= OTP_POLICY.maxEmailSends) {
+    const oldest = Math.min(...emailRec.sendTimestamps);
+    const retryAfterSeconds = Math.max(1, Math.ceil((OTP_POLICY.windowMs - (now - oldest)) / 1000));
+    const mins = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+    return {
+      allowed: false,
+      code: 'EMAIL_RATE_LIMIT',
+      retryAfterSeconds,
+      error: `Limite atteinte pour cette adresse e-mail (3 envois / 15 min). Réessayez dans environ ${mins} min.`,
+    };
+  }
+
+  // 3) Enforce max 5 sends / 15 min per IP
+  if (ipRec.sendTimestamps.length >= OTP_POLICY.maxIpSends) {
+    const oldest = Math.min(...ipRec.sendTimestamps);
+    const retryAfterSeconds = Math.max(1, Math.ceil((OTP_POLICY.windowMs - (now - oldest)) / 1000));
+    const mins = Math.max(1, Math.ceil(retryAfterSeconds / 60));
+    return {
+      allowed: false,
+      code: 'IP_RATE_LIMIT',
+      retryAfterSeconds,
+      error: `Trop de demandes de codes depuis votre réseau (5 envois / 15 min). Réessayez dans environ ${mins} min.`,
+    };
+  }
+
+  // Reserve slot & invalidate any previous OTP challenge window (new generation, reset attempts)
+  emailRec.sendTimestamps.push(now);
+  emailRec.lastSentAt = now;
+  emailRec.activeExpiresAt = now + OTP_POLICY.ttlMs;
+  emailRec.attempts = 0;
+  emailRec.consumed = false;
+  emailRec.generation += 1;
+  emailRec.updatedAt = now;
+
+  ipRec.sendTimestamps.push(now);
+  ipRec.updatedAt = now;
+
+  store.otpEmailGuards[eKey] = emailRec;
+  store.otpIpGuards[iKey] = ipRec;
+  persistStore(store);
+
+  return {
+    allowed: true,
+    cooldownSeconds: OTP_POLICY.resendCooldownSeconds,
+    expiresInSeconds: OTP_POLICY.ttlSeconds,
+    remainingSends: Math.max(0, OTP_POLICY.maxEmailSends - emailRec.sendTimestamps.length),
+    generation: emailRec.generation,
+    expiresAtIso: new Date(emailRec.activeExpiresAt).toISOString(),
+  };
+}
+
+export function checkOtpVerifyAllowed(input: {
+  purpose: OtpPurpose;
+  email: string;
+  ip: string;
+  now?: number;
+}):
+  | { allowed: true; attemptsUsed: number; remainingAttempts: number; expiresInSeconds: number }
+  | {
+      allowed: false;
+      code: 'OTP_EXPIRED' | 'OTP_ALREADY_USED' | 'OTP_LOCKED' | 'OTP_IP_RATE_LIMIT' | 'OTP_NOT_REQUESTED';
+      retryAfterSeconds?: number;
+      error: string;
+    } {
+  const store = readStore();
+  const now = input.now ?? Date.now();
+  const eKey = otpEmailKey(input.purpose, input.email);
+  const iKey = otpIpKey(input.purpose, input.ip);
+
+  const ipRec = store.otpIpGuards[iKey];
+  if (ipRec) {
+    const recentVerifies = ipRec.verifyTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+    if (recentVerifies.length >= OTP_POLICY.maxIpVerifyAttempts) {
+      const oldest = Math.min(...recentVerifies);
+      const retryAfterSeconds = Math.max(1, Math.ceil((OTP_POLICY.windowMs - (now - oldest)) / 1000));
+      return {
+        allowed: false,
+        code: 'OTP_IP_RATE_LIMIT',
+        retryAfterSeconds,
+        error: 'Trop de tentatives. Veuillez recommencer plus tard.',
+      };
+    }
+  }
+
+  const emailRec = store.otpEmailGuards[eKey];
+  if (!emailRec || emailRec.lastSentAt <= 0) {
+    return {
+      allowed: false,
+      code: 'OTP_NOT_REQUESTED',
+      error: 'Aucun code actif pour cette adresse. Demandez un nouveau code.',
+    };
+  }
+  if (emailRec.consumed) {
+    return {
+      allowed: false,
+      code: 'OTP_ALREADY_USED',
+      error: 'Ce code a déjà été utilisé. Demandez-en un nouveau.',
+    };
+  }
+  if (emailRec.attempts >= OTP_POLICY.maxVerifyAttempts) {
+    return {
+      allowed: false,
+      code: 'OTP_LOCKED',
+      error: 'Trop de tentatives. Veuillez recommencer.',
+    };
+  }
+  if (now > emailRec.activeExpiresAt) {
+    return {
+      allowed: false,
+      code: 'OTP_EXPIRED',
+      error: 'Ce code a expiré. Demandez-en un nouveau.',
+    };
+  }
+
+  return {
+    allowed: true,
+    attemptsUsed: emailRec.attempts,
+    remainingAttempts: Math.max(0, OTP_POLICY.maxVerifyAttempts - emailRec.attempts),
+    expiresInSeconds: Math.max(0, Math.ceil((emailRec.activeExpiresAt - now) / 1000)),
+  };
+}
+
+export function recordOtpVerifyOutcome(input: {
+  purpose: OtpPurpose;
+  email: string;
+  ip: string;
+  success: boolean;
+  now?: number;
+}): {
+  attempts: number;
+  locked: boolean;
+  consumed: boolean;
+} {
+  const store = readStore();
+  const now = input.now ?? Date.now();
+  const eKey = otpEmailKey(input.purpose, input.email);
+  const iKey = otpIpKey(input.purpose, input.ip);
+
+  const ipRec: OtpIpGuardRecord = store.otpIpGuards[iKey] ?? {
+    sendTimestamps: [],
+    verifyTimestamps: [],
+    updatedAt: now,
+  };
+  ipRec.verifyTimestamps = ipRec.verifyTimestamps.filter((t) => now - t < OTP_POLICY.windowMs);
+  ipRec.verifyTimestamps.push(now);
+  ipRec.updatedAt = now;
+  store.otpIpGuards[iKey] = ipRec;
+
+  const emailRec = store.otpEmailGuards[eKey];
+  if (!emailRec) {
+    persistStore(store);
+    return { attempts: 0, locked: false, consumed: false };
+  }
+
+  if (input.success) {
+    emailRec.consumed = true;
+    emailRec.activeExpiresAt = 0; // immediately invalidate for single-use
+    emailRec.updatedAt = now;
+    store.otpEmailGuards[eKey] = emailRec;
+    persistStore(store);
+    return { attempts: emailRec.attempts, locked: false, consumed: true };
+  }
+
+  emailRec.attempts += 1;
+  const locked = emailRec.attempts >= OTP_POLICY.maxVerifyAttempts;
+  if (locked) {
+    // Invalidate active challenge immediately upon 5th incorrect attempt
+    emailRec.activeExpiresAt = 0;
+  }
+  emailRec.updatedAt = now;
+  store.otpEmailGuards[eKey] = emailRec;
+  persistStore(store);
+  return { attempts: emailRec.attempts, locked, consumed: false };
+}
+

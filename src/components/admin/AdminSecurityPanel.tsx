@@ -236,12 +236,12 @@ export function AdminSecurityPanel({ onToast }: AdminSecurityPanelProps) {
             </h3>
             <div className="space-y-2 text-xs">
               <StatusRow
-                label="Firebase Authentication (vérification JWT JWKS)"
-                configured={integrations.firebaseAuth.configured}
+                label="Supabase Auth (vérification serveur officielle)"
+                configured={integrations.supabaseAuth.configured}
                 note={
-                  integrations.firebaseAuth.configured
-                    ? 'Actif côté serveur'
-                    : 'Définir FIREBASE_PROJECT_ID'
+                  integrations.supabaseAuth.configured
+                    ? 'Actif côté serveur (getUser)'
+                    : 'Définir SUPABASE_URL et SUPABASE_ANON_KEY'
                 }
               />
               <StatusRow

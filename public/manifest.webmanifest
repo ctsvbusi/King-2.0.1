@@ -1,0 +1,59 @@
+{
+  "id": "/",
+  "name": "KING YVAN — Digital Experience Platform",
+  "short_name": "KING YVAN",
+  "description": "Découvrez, testez et pilotez vos projets numériques avec KING YVAN Digital Experience Platform.",
+  "lang": "fr",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait-primary",
+  "theme_color": "#080A09",
+  "background_color": "#080A09",
+  "categories": ["business", "productivity"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Explorer les projets",
+      "short_name": "Explorer",
+      "description": "Parcourir les réalisations et démonstrations",
+      "url": "/explorer",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Nouveau projet",
+      "short_name": "Projet",
+      "description": "Démarrer une nouvelle demande de projet",
+      "url": "/projet",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Discussions",
+      "short_name": "Messages",
+      "description": "Accéder à vos échanges",
+      "url": "/discussions",
+      "icons": [{ "src": "/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

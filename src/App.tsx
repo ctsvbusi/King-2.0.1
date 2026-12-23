@@ -23,6 +23,8 @@ import { NewProjectWizard } from './components/client/NewProjectWizard';
 import { NotificationsDrawer } from './components/client/NotificationsDrawer';
 import { ProfileView } from './components/client/ProfileView';
 import { InteractiveDemoModal } from './components/InteractiveDemoModal';
+import { IOSInstallGuideModal, PWAInstallBanner } from './components/PWAInstallPrompt';
+import { PWAUpdateBanner } from './components/PWAUpdateBanner';
 import { ProjectDetailModal, type ProjectDetailTab } from './components/ProjectDetailModal';
 import {
   ForbiddenState,
@@ -33,6 +35,8 @@ import {
 } from './components/states';
 import { useNetworkStatus } from './hooks/useNetworkStatus';
 import { usePlatformStore } from './hooks/usePlatformStore';
+import { usePWAInstall } from './hooks/usePWAInstall';
+import { subscribeSupabaseAuthChanges } from './utils/supabaseClient';
 import type {
   AdminTab,
   ClientTab,
@@ -65,6 +69,7 @@ function normalizePath(raw: string): string {
 
 export default function App() {
   const store = usePlatformStore();
+  const pwa = usePWAInstall();
   const { db, currentUser } = store;
 
   const [space, setSpace] = useState<'client' | 'admin'>(() =>
@@ -83,6 +88,7 @@ export default function App() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authMessage, setAuthMessage] = useState<string | undefined>(undefined);
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
 
   const [detailState, setDetailState] = useState<{
@@ -151,6 +157,17 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // Open auth screen automatically when returning from a Supabase password recovery email link
+  useEffect(() => {
+    const unsubscribe = subscribeSupabaseAuthChanges((event) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setAuthMessage('Définissez votre nouveau mot de passe sécurisé.');
+        setAuthModalOpen(true);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 2600);
@@ -165,8 +182,9 @@ export default function App() {
     );
   }, [db.settings.accentColor]);
 
-  const openAuth = (message?: string) => {
+  const openAuth = (message?: string, initialMode: 'login' | 'register' = 'login') => {
     setAuthMessage(message);
+    setAuthInitialMode(initialMode);
     setAuthModalOpen(true);
   };
 
@@ -629,6 +647,13 @@ export default function App() {
           />
         </ModuleErrorBoundary>
 
+        <PWAUpdateBanner
+          visible={pwa.updateAvailable}
+          isUpdating={pwa.isUpdating}
+          onUpdate={pwa.applyUpdate}
+          onDismiss={pwa.dismissUpdate}
+        />
+
         <Toast toast={toast} />
       </>
     );
@@ -733,7 +758,7 @@ export default function App() {
             currentUser={currentUser}
             initialDraft={wizardDraft}
             responseSlaText={db.settings.responseSlaText}
-            onRequireAuth={(msg) => openAuth(msg)}
+            onRequireAuth={(msg, mode) => openAuth(msg, mode)}
             onSubmitRequest={store.submitProjectRequest}
             onGoHome={() => setClientTab('accueil')}
             onGoProfile={() => setClientTab('profil')}
@@ -789,6 +814,7 @@ export default function App() {
               return res;
             }}
             onNotifyToast={showToast}
+            pwa={pwa}
           />
         )}
         </ModuleErrorBoundary>
@@ -900,6 +926,7 @@ export default function App() {
           <AuthScreen
             onClose={() => setAuthModalOpen(false)}
             contextMessage={authMessage}
+            initialMode={authInitialMode}
             onLogin={store.login}
             onGoogleLogin={store.googleLogin}
             onDemoLogin={store.demoLogin}
@@ -921,6 +948,23 @@ export default function App() {
           />
         </ModuleErrorBoundary>
       )}
+
+      {!authModalOpen && !demoProject && !detailState.project && !notifDrawerOpen && (
+        <PWAInstallBanner pwa={pwa} onNotify={showToast} />
+      )}
+
+      <IOSInstallGuideModal
+        open={pwa.iosGuideOpen}
+        isIOSSafari={pwa.isIOSSafari}
+        onClose={pwa.closeIOSGuide}
+      />
+
+      <PWAUpdateBanner
+        visible={pwa.updateAvailable}
+        isUpdating={pwa.isUpdating}
+        onUpdate={pwa.applyUpdate}
+        onDismiss={pwa.dismissUpdate}
+      />
 
       <Toast toast={toast} />
     </div>

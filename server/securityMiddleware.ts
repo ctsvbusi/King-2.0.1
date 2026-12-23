@@ -12,8 +12,8 @@ import {
   type ServerAccountRecord,
   type ServerSessionRecord,
 } from './securityStore.ts';
-import { verifyFirebaseIdToken } from './firebaseAuthVerifier.ts';
-import { findAccountByFirebaseUid } from './securityStore.ts';
+import { verifySupabaseAccessToken } from './supabaseAuthVerifier.ts';
+import { findAccountBySupabaseUid } from './securityStore.ts';
 import { logSecurityEventToSupabase } from './supabaseClient.ts';
 
 // ---------- Secrets & signing keys (env first, CSPRNG in-memory fallback) ----------
@@ -34,7 +34,7 @@ export interface AuthenticatedContext {
   email: string;
   name: string;
   role: 'client' | 'admin';
-  authProvider: 'local' | 'firebase';
+  authProvider: 'local' | 'supabase';
   authSource: AuthSource;
   emailVerified: boolean;
   session?: ServerSessionRecord;
@@ -114,15 +114,23 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-export function setSessionCookie(req: Request, res: Response, rawToken: string, expiresAtIso: string): void {
+export function setSessionCookie(
+  req: Request,
+  res: Response,
+  rawToken: string,
+  expiresAtIso: string,
+  options?: { sessionOnly?: boolean },
+): void {
   const maxAgeSec = Math.max(60, Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000));
   const secure = isRequestHttps(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     'HttpOnly',
-    `Max-Age=${maxAgeSec}`,
   ];
+  if (!options?.sessionOnly) {
+    parts.push(`Max-Age=${maxAgeSec}`);
+  }
   if (secure) {
     // SameSite=None; Secure; Partitioned supports embedded HTTPS preview iframes safely
     parts.push('Secure', 'SameSite=None', 'Partitioned');
@@ -178,12 +186,14 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
       'Content-Security-Policy',
       [
         "default-src 'self'",
-        "script-src 'self' 'unsafe-inline' https://apis.google.com",
+        "script-src 'self' 'unsafe-inline' https://apis.google.com https://challenges.cloudflare.com",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob: https:",
-        "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://firebase.googleapis.com https://firebaseinstallations.googleapis.com",
-        "frame-src 'self' blob: data: https://*.firebaseapp.com https://accounts.google.com",
+        "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://www.googleapis.com https://challenges.cloudflare.com",
+        "frame-src 'self' blob: data: https://accounts.google.com https://challenges.cloudflare.com",
+        "worker-src 'self'",
+        "manifest-src 'self'",
         "object-src 'none'",
         "base-uri 'self'",
         "form-action 'self'",
@@ -701,40 +711,40 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
     return;
   }
 
-  // 2. Otherwise verify as Firebase ID Token (RS256 against Google public JWKS)
+  // 2. Otherwise verify as official Supabase Auth access token via supabase.auth.getUser()
   if (token.split('.').length === 3) {
-    const fb = await verifyFirebaseIdToken(token);
-    if (fb.ok) {
-      const profile = findAccountByFirebaseUid(fb.payload.uid);
+    const sb = await verifySupabaseAccessToken(token);
+    if (sb.ok) {
+      const profile = findAccountBySupabaseUid(sb.payload.uid);
       if (profile && profile.status === 'active' && !isEntityBlocked('user', profile.id)) {
         req.authCtx = {
           userId: profile.id,
           email: profile.email,
           name: profile.name,
           role: profile.role,
-          authProvider: 'firebase',
+          authProvider: 'supabase',
           authSource: source,
-          emailVerified: fb.payload.emailVerified,
+          emailVerified: sb.payload.emailVerified,
           account: profile,
           rawToken: token,
         };
-      } else if (!profile) {
-        // Valid Firebase identity without linked elevated profile -> lowest privilege client only
+      } else if (!profile && sb.payload.emailVerified) {
+        // Valid verified Supabase identity without linked elevated profile -> lowest privilege client only
         req.authCtx = {
-          userId: fb.payload.uid,
-          email: fb.payload.email || '',
-          name: fb.payload.name || 'Utilisateur',
+          userId: sb.payload.uid,
+          email: sb.payload.email || '',
+          name: sb.payload.name || 'Utilisateur',
           role: 'client',
-          authProvider: 'firebase',
+          authProvider: 'supabase',
           authSource: source,
-          emailVerified: fb.payload.emailVerified,
+          emailVerified: true,
           account: null,
           rawToken: token,
         };
       }
-    } else if (fb.reason !== 'FIREBASE_NOT_CONFIGURED') {
+    } else if (sb.reason !== 'SUPABASE_AUTH_NOT_CONFIGURED') {
       const ip = getClientIp(req);
-      addRiskSignal(ip, 15, `invalid_token:${fb.reason}`);
+      addRiskSignal(ip, 15, `invalid_token:${sb.reason}`);
       recordSecurityEvent({
         eventType: 'auth_token_invalid',
         ip,
@@ -742,7 +752,7 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
         method: req.method,
         riskScore: 40,
         decision: 'denied',
-        reason: `Jeton Firebase rejeté (${fb.reason}).`,
+        reason: `Jeton Supabase rejeté (${sb.reason}).`,
       });
     }
   }

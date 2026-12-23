@@ -63,7 +63,7 @@ import {
 import { registerAuthAndSecurityRoutes } from './server/authRoutes.ts';
 import { recordSecurityEvent } from './server/securityStore.ts';
 import { getSupabaseStatus } from './server/supabaseClient.ts';
-import { isFirebaseVerifierConfigured } from './server/firebaseAuthVerifier.ts';
+import { isSupabaseAuthVerifierConfigured } from './server/supabaseAuthVerifier.ts';
 
 const MAX_SOURCE_TEXT_BYTES = 1024 * 1024; // 1 MB text read ceiling for source viewer
 const SAFE_PREVIEW_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
@@ -548,7 +548,7 @@ async function startServer() {
   // Explicit CORS allowlist on /api/* (NO wildcard)
   app.use('/api', apiCorsAndOriginMiddleware);
 
-  // Attach verified server-side authentication context (opaque session token or Firebase ID token)
+  // Attach verified server-side authentication context (opaque session token or Supabase Auth token)
   app.use(attachAuthContext);
 
   // Endpoint-specific rate limiters (built-in sliding window, zero Cloudflare dependency)
@@ -630,7 +630,7 @@ async function startServer() {
       const jobs = listQueueJobs();
       const projects = listSharedProjects();
       const cloudStorageConfigured = Boolean(process.env.GCS_BUCKET || process.env.S3_BUCKET || getSupabaseStatus().configured);
-      const firebaseConfigured = isFirebaseVerifierConfigured();
+      const supabaseAuthConfigured = isSupabaseAuthVerifierConfigured();
       const externalWorkerConfigured = Boolean(process.env.EXTERNAL_BUILD_WORKER_URL);
       const durable = cloudStorageConfigured;
       const latest = builds[0] ?? null;
@@ -676,7 +676,7 @@ async function startServer() {
           writable: storageCheck.writable,
           durable,
           cloudStorageConfigured,
-          firebaseConfigured,
+          supabaseAuthConfigured,
           totalBuilds: builds.length,
           publishedProjects: projects.filter((p) => p.isPublished).length,
           totalBytes: getStorageTotalBytes(),
@@ -1966,6 +1966,34 @@ try{
       }
     }
     next();
+  });
+
+  // Explicit PWA headers for manifest.webmanifest and Service Worker (both dev & prod)
+  const pwaAssetDir = isProd
+    ? path.resolve(process.cwd(), 'dist')
+    : path.resolve(process.cwd(), 'public');
+
+  app.get('/manifest.webmanifest', (_req: Request, res: Response, next: NextFunction) => {
+    const manifestPath = path.join(pwaAssetDir, 'manifest.webmanifest');
+    if (!fs.existsSync(manifestPath)) {
+      next();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.sendFile(manifestPath);
+  });
+
+  app.get('/sw.js', (_req: Request, res: Response, next: NextFunction) => {
+    const swPath = path.join(pwaAssetDir, 'sw.js');
+    if (!fs.existsSync(swPath)) {
+      next();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Service-Worker-Allowed', '/');
+    res.sendFile(swPath);
   });
 
   if (isProd) {

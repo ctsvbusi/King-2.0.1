@@ -4,7 +4,7 @@
  * SECURITY MODEL:
  * - SUPABASE_SERVICE_ROLE_KEY stays strictly in process.env on the server.
  *   It must NEVER be exposed to React, Vite, GitHub, or any client response.
- * - Because service_role bypasses RLS, callers MUST verify Firebase ID token /
+ * - Because service_role bypasses RLS, callers MUST verify Supabase Auth token /
  *   server session identity, role, and resource ownership BEFORE calling any helper here.
  * - SUPABASE_URL is validated strictly (HTTPS required in production, blocks loopback
  *   in prod and link-local/private metadata IPs) to prevent SSRF via misconfiguration.
@@ -158,13 +158,17 @@ export async function logSecurityEventToSupabase(event: {
 }
 
 export async function upsertProfileInSupabase(profile: {
-  firebase_uid: string;
+  supabase_uid?: string | null;
+  firebase_uid?: string | null;
   email: string;
   display_name: string;
   role: 'client' | 'admin';
   status: 'active' | 'suspended' | 'banned';
+  email_verified?: boolean;
+  auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
 }): Promise<boolean> {
-  const res = await supabaseRequest('/rest/v1/profiles?on_conflict=firebase_uid', {
+  const conflictTarget = profile.supabase_uid ? 'supabase_uid' : 'email';
+  const res = await supabaseRequest(`/rest/v1/profiles?on_conflict=${conflictTarget}`, {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: profile,
@@ -177,7 +181,7 @@ export async function upsertSessionInSupabase(session: {
   user_ref: string;
   role: 'client' | 'admin';
   token_hash: string;
-  auth_provider: 'local' | 'firebase';
+  auth_provider: 'local' | 'supabase';
   ip_masked: string;
   user_agent_summary: string;
   expires_at: string;

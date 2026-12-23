@@ -50,7 +50,7 @@ import {
   isDangerousBinaryExt,
   isUnsafeZipPath,
 } from '../server/buildEngine.ts';
-import { verifyFirebaseIdToken } from '../server/firebaseAuthVerifier.ts';
+import { verifySupabaseAccessToken } from '../server/supabaseAuthVerifier.ts';
 import { validateSupabaseUrl } from '../server/supabaseClient.ts';
 
 interface TestResult {
@@ -306,22 +306,29 @@ async function main() {
       return 'Réponse générique anti-énumération puis HTTP 429 après rafale';
     });
 
-    // T03c: /api/auth/firebase rejects malformed and forged ID tokens
-    await runCase('T03c', 'Rejet des jetons Firebase invalides sur /api/auth/firebase', async () => {
-      const shortRes = await fetch(`${baseUrl}/api/auth/firebase`, {
+    // T03c: /api/auth/supabase rejects malformed/forged tokens & legacy /api/auth/firebase is removed
+    await runCase('T03c', 'Rejet des jetons invalides sur /api/auth/supabase & retrait de /api/auth/firebase', async () => {
+      const legacyRes = await fetch(`${baseUrl}/api/auth/firebase`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken: 'bad' }),
+        body: JSON.stringify({ idToken: 'legacy' }),
+      });
+      assert.equal(legacyRes.status, 404, `L'ancienne route /api/auth/firebase doit répondre 404, reçu ${legacyRes.status}`);
+
+      const shortRes = await fetch(`${baseUrl}/api/auth/supabase`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accessToken: 'bad' }),
       });
       assert.ok(shortRes.status === 400 || shortRes.status === 503, `Attendu 400/503, reçu ${shortRes.status}`);
       const fakeJwt = `${'a'.repeat(40)}.${'b'.repeat(40)}.${'c'.repeat(40)}`;
-      const fakeRes = await fetch(`${baseUrl}/api/auth/firebase`, {
+      const fakeRes = await fetch(`${baseUrl}/api/auth/supabase`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idToken: fakeJwt }),
+        body: JSON.stringify({ accessToken: fakeJwt }),
       });
       assert.ok(fakeRes.status === 401 || fakeRes.status === 503, `Attendu 401/503, reçu ${fakeRes.status}`);
-      return `Rejet strict des jetons invalides (court: ${shortRes.status}, falsifié: ${fakeRes.status})`;
+      return `Ancienne route Firebase retirée (404) ; Supabase rejette court (${shortRes.status}) et falsifié (${fakeRes.status})`;
     });
 
     // T04: Isolation user A vs user B
@@ -374,9 +381,9 @@ async function main() {
         headers: { Authorization: 'Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.sig' },
       });
       assert.equal(badJwt.status, 401);
-      const fbRes = await verifyFirebaseIdToken('invalid.jwt.value');
-      assert.equal(fbRes.ok, false);
-      return 'Faux jeton opaque: 401 ; JWT alg=none: 401';
+      const sbRes = await verifySupabaseAccessToken('invalid.jwt.value');
+      assert.equal(sbRes.ok, false);
+      return 'Faux jeton opaque: 401 ; JWT alg=none: 401 ; verifySupabaseAccessToken rejette';
     });
 
     // T07: Authenticated client blocked on admin routes

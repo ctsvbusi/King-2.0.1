@@ -30,7 +30,7 @@ interface NewProjectWizardProps {
   currentUser: UserAccount | null;
   initialDraft?: { type?: ProjectType; projectName?: string; description?: string };
   responseSlaText: string;
-  onRequireAuth: (message: string) => void;
+  onRequireAuth: (message: string, mode?: 'login' | 'register') => void;
   onSubmitRequest: (input: CreateRequestInput) => ActionResult<ProjectRequest>;
   onGoHome: () => void;
   onGoProfile: () => void;
@@ -123,6 +123,10 @@ export function NewProjectWizard({
 
   const handleNext = () => {
     setError(null);
+    if (!currentUser) {
+      onRequireAuth('Créez un compte pour soumettre votre projet.', 'register');
+      return;
+    }
     if (step === 2) {
       if (!projectName.trim()) {
         setError('Veuillez indiquer le nom du projet.');
@@ -142,7 +146,7 @@ export function NewProjectWizard({
     if (submitting) return;
     setError(null);
     if (!currentUser) {
-      onRequireAuth('Connectez-vous ou créez un compte pour envoyer votre demande de projet.');
+      onRequireAuth('Créez un compte pour soumettre votre projet.', 'register');
       return;
     }
     setSubmitting(true);
@@ -552,7 +556,11 @@ export function NewProjectWizard({
           onClick={step < 4 ? handleNext : handleSubmit}
           className="flex-1 inline-flex items-center justify-center gap-2 py-3.5 px-5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-sm font-bold transition-colors"
         >
-          {step < 4 ? 'Continuer' : 'Envoyer ma demande'}
+          {!currentUser
+            ? 'Créer un compte pour continuer'
+            : step < 4
+              ? 'Continuer'
+              : 'Envoyer ma demande'}
           <ArrowRight className="w-4 h-4" />
         </button>
       </div>

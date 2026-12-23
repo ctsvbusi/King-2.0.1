@@ -211,7 +211,7 @@ export interface ServerDiagnostics {
     writable: boolean;
     durable: boolean;
     cloudStorageConfigured: boolean;
-    firebaseConfigured: boolean;
+    supabaseAuthConfigured: boolean;
     totalBuilds: number;
     publishedProjects: number;
     totalBytes: number;

@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ActionResult } from '../../hooks/usePlatformStore';
+import type { PWAInstallState } from '../../hooks/usePWAInstall';
 import type { ProjectItem, ProjectRequest, UserAccount } from '../../types';
 import {
   formatBytes,
@@ -37,6 +38,7 @@ import {
 import { Avatar } from '../Avatar';
 import { ProjectCardPoster } from '../ProjectCardPoster';
 import type { ProjectDetailTab } from '../ProjectDetailModal';
+import { PWAInstallProfileItem } from '../PWAInstallPrompt';
 
 interface ProfileViewProps {
   currentUser: UserAccount | null;
@@ -64,6 +66,7 @@ interface ProfileViewProps {
   onLogout: () => void;
   onRevokeAllSessions?: () => Promise<ActionResult<{ revokedCount: number }>>;
   onNotifyToast: (msg: string) => void;
+  pwa?: PWAInstallState;
 }
 
 const AVATAR_SWATCHES = ['#166534', '#0F766E', '#1D4ED8', '#334155', '#4D7C0F', '#14532D'];
@@ -85,6 +88,7 @@ export function ProfileView({
   onLogout,
   onRevokeAllSessions,
   onNotifyToast,
+  pwa,
 }: ProfileViewProps) {
   const [tab, setTab] = useState<'projets' | 'likes'>('projets');
   const [editing, setEditing] = useState(false);
@@ -109,7 +113,7 @@ export function ProfileView({
   if (!currentUser) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16 pb-28 text-center space-y-5 animate-ky-in">
-        <Avatar initials="KY" color="#166534" name="Visiteur" size="xl" />
+        <Avatar initials="KY" color="#166534" name="Visiteur" size="xl" fallbackIcon="user" />
         <div className="space-y-2">
           <h1 className="font-display font-bold text-2xl text-white">Votre espace personnel</h1>
           <p className="text-sm text-[#9BA59F] leading-relaxed">
@@ -123,6 +127,13 @@ export function ProfileView({
         >
           Se connecter / S’inscrire
         </button>
+        {pwa && !pwa.isInstalled && (
+          <div className="max-w-xs mx-auto pt-2">
+            <div className="rounded-2xl bg-[#121614] border border-[#222925] overflow-hidden">
+              <PWAInstallProfileItem pwa={pwa} onNotify={onNotifyToast} />
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -665,6 +676,7 @@ export function ProfileView({
             Connexion et accès
           </h2>
           <div className="rounded-2xl bg-[#121614] border border-[#222925] divide-y divide-[#1E2521] overflow-hidden">
+            {pwa && <PWAInstallProfileItem pwa={pwa} onNotify={onNotifyToast} />}
             {onRevokeAllSessions && (
               <button
                 type="button"
@@ -727,6 +739,7 @@ export function ProfileView({
           name={currentUser.name}
           size="xl"
           verified={currentUser.verified}
+          fallbackIcon="user"
         />
 
         <div className="space-y-1">

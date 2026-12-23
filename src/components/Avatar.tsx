@@ -1,4 +1,4 @@
-import { Check } from 'lucide-react';
+import { Check, User } from 'lucide-react';
 
 interface AvatarProps {
   initials: string;
@@ -7,6 +7,7 @@ interface AvatarProps {
   name: string;
   size?: 'sm' | 'md' | 'lg' | 'xl';
   verified?: boolean;
+  fallbackIcon?: 'initials' | 'user';
 }
 
 export function Avatar({
@@ -16,12 +17,20 @@ export function Avatar({
   name,
   size = 'md',
   verified = false,
+  fallbackIcon = 'initials',
 }: AvatarProps) {
   const sizeCls = {
     sm: 'w-8 h-8 text-xs',
     md: 'w-11 h-11 text-sm',
     lg: 'w-14 h-14 text-base',
     xl: 'w-24 h-24 text-2xl',
+  }[size];
+
+  const iconSizeCls = {
+    sm: 'w-4 h-4',
+    md: 'w-5 h-5',
+    lg: 'w-7 h-7',
+    xl: 'w-11 h-11',
   }[size];
 
   return (
@@ -41,7 +50,11 @@ export function Avatar({
           }}
           aria-label={name}
         >
-          {initials}
+          {fallbackIcon === 'user' ? (
+            <User className={`${iconSizeCls} text-white`} strokeWidth={1.75} />
+          ) : (
+            initials
+          )}
         </div>
       )}
       {verified && size === 'xl' && (

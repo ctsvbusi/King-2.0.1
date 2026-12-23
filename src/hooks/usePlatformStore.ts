@@ -33,7 +33,7 @@ import {
   serverCheckSession,
   serverCheckVerificationResendGuard,
   serverDemoLogin,
-  serverFirebaseGoogleLogin,
+  serverSupabaseLogin,
   serverLogin,
   serverLogout,
   serverRevokeAllMySessions,
@@ -41,11 +41,16 @@ import {
   unpublishBuildOnServer,
 } from '../utils/buildApi';
 import {
-  resendFirebaseVerificationEmail,
-  signInWithFirebaseEmail,
-  signInWithGooglePopup,
-  signOutFirebaseClient,
-} from '../utils/firebaseClient';
+  getSupabaseCurrentSession,
+  isSupabaseRecoveryPending,
+  resendSupabaseVerificationEmail,
+  setSupabaseRememberMode,
+  signInWithSupabaseEmail,
+  signInWithSupabaseGoogle,
+  signOutSupabaseClient,
+  subscribeSupabaseAuthChanges,
+  updateSupabasePassword,
+} from '../utils/supabaseClient';
 
 const STORAGE_KEY = 'king_yvan_platform_v2';
 const SESSION_KEY = 'king_yvan_session_user_id';
@@ -416,34 +421,77 @@ export function usePlatformStore() {
     [db.users, syncSharedProjectsFromServer],
   );
 
-  const login = useCallback(
-    async (email: string, password: string): Promise<ActionResult<UserAccount>> => {
-      const normalized = email.trim().toLowerCase();
+  // Automatic Supabase Auth OAuth PKCE callback & session exchange (runs silently on return from Google)
+  const exchangingTokenRef = useRef<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const exchangeSession = async (accessToken: string | undefined) => {
+      if (!accessToken || cancelled || isSupabaseRecoveryPending() || exchangingTokenRef.current === accessToken) return;
+      exchangingTokenRef.current = accessToken;
+      const res = await serverSupabaseLogin(accessToken);
+      if (cancelled) return;
+      if (res.ok) {
+        applyServerAuthenticatedUser(res.data.user, { avatarUrl: res.data.picture });
+      } else {
+        exchangingTokenRef.current = null;
+        if (res.code === 'EMAIL_NOT_VERIFIED') {
+          void signOutSupabaseClient();
+        }
+      }
+    };
 
-      // 1) Try native Firebase Email/Password authentication first (checks reload + emailVerified)
-      const fbRes = await signInWithFirebaseEmail(normalized, password);
-      if (fbRes.ok) {
-        const exchange = await serverFirebaseGoogleLogin(fbRes.idToken);
+    void getSupabaseCurrentSession().then((sess) => {
+      if (sess?.access_token && !isSupabaseRecoveryPending()) {
+        void exchangeSession(sess.access_token);
+      }
+    });
+
+    const unsubscribe = subscribeSupabaseAuthChanges((event, sess) => {
+      if (event === 'PASSWORD_RECOVERY') return;
+      if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && sess?.access_token) {
+        if (isSupabaseRecoveryPending()) return;
+        void exchangeSession(sess.access_token);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [applyServerAuthenticatedUser]);
+
+  const login = useCallback(
+    async (
+      email: string,
+      password: string,
+      rememberMe = false,
+    ): Promise<ActionResult<UserAccount>> => {
+      const normalized = email.trim().toLowerCase();
+      setSupabaseRememberMode(rememberMe);
+
+      // 1) Try native Supabase Auth Email/Password first (enforces email_confirmed_at)
+      const sbRes = await signInWithSupabaseEmail(normalized, password);
+      if (sbRes.ok) {
+        const exchange = await serverSupabaseLogin(sbRes.accessToken, rememberMe);
         if (!exchange.ok) {
-          void signOutFirebaseClient();
+          void signOutSupabaseClient();
           return { ok: false, code: exchange.code, error: exchange.error };
         }
         return {
           ok: true,
           data: applyServerAuthenticatedUser(exchange.data.user, {
-            avatarUrl: exchange.data.picture || fbRes.photoURL,
+            avatarUrl: exchange.data.picture || sbRes.photoURL,
           }),
         };
       }
-      if (fbRes.code === 'EMAIL_NOT_VERIFIED') {
-        return { ok: false, code: 'EMAIL_NOT_VERIFIED', error: fbRes.error };
+      if (sbRes.code === 'EMAIL_NOT_VERIFIED') {
+        return { ok: false, code: 'EMAIL_NOT_VERIFIED', error: sbRes.error };
       }
-      if (fbRes.code === 'RATE_LIMITED') {
-        return { ok: false, code: 'RATE_LIMITED', error: fbRes.error };
+      if (sbRes.code === 'RATE_LIMITED') {
+        return { ok: false, code: 'RATE_LIMITED', error: sbRes.error };
       }
 
       // 2) Fallback to server-side login (supports server-only admin/demo accounts or unmigrated accounts)
-      const serverRes = await serverLogin(normalized, password);
+      const serverRes = await serverLogin(normalized, password, rememberMe);
       if (!serverRes.ok) {
         return { ok: false, code: serverRes.code, error: serverRes.error };
       }
@@ -456,10 +504,11 @@ export function usePlatformStore() {
   const resendVerification = useCallback(
     async (input: {
       email: string;
-      password: string;
+      password?: string;
       website_url_hp?: string;
       challengeToken?: string | null;
-    }): Promise<ActionResult<{ alreadyVerified?: boolean }>> => {
+      turnstileToken?: string | null;
+    }): Promise<ActionResult<{ alreadyVerified?: boolean; retryAfterSeconds?: number; cooldownSeconds?: number; expiresInSeconds?: number }>> => {
       const cleanEmail = input.email.trim().toLowerCase();
       if (!cleanEmail) {
         return { ok: false, error: 'Adresse e-mail requise.' };
@@ -468,20 +517,30 @@ export function usePlatformStore() {
         email: cleanEmail,
         website_url_hp: input.website_url_hp,
         challengeToken: input.challengeToken,
+        turnstileToken: input.turnstileToken,
       });
       if (!guard.ok) {
-        return { ok: false, error: guard.error || 'Trop de demandes. Patientez quelques minutes.' };
+        return {
+          ok: false,
+          code: guard.code,
+          error: guard.error || 'Trop de demandes. Patientez quelques minutes.',
+          data: { retryAfterSeconds: guard.retryAfterSeconds },
+        };
       }
-      const fbRes = await resendFirebaseVerificationEmail(cleanEmail, input.password);
-      if (!fbRes.ok) {
-        return { ok: false, error: fbRes.error };
+      const sbRes = await resendSupabaseVerificationEmail(cleanEmail);
+      if (!sbRes.ok) {
+        return { ok: false, error: sbRes.error };
       }
       return {
         ok: true,
-        data: { alreadyVerified: Boolean(fbRes.alreadyVerified) },
-        message: fbRes.alreadyVerified
+        data: {
+          alreadyVerified: Boolean(sbRes.alreadyVerified),
+          cooldownSeconds: guard.cooldownSeconds,
+          expiresInSeconds: guard.expiresInSeconds,
+        },
+        message: sbRes.alreadyVerified
           ? 'Votre adresse e-mail est déjà vérifiée. Vous pouvez maintenant vous connecter.'
-          : 'Un nouveau lien de vérification a été envoyé. Vérifiez aussi vos courriers indésirables.',
+          : 'Un nouveau code de vérification à 6 chiffres a été envoyé. Vérifiez aussi vos courriers indésirables.',
       };
     },
     [],
@@ -510,29 +569,21 @@ export function usePlatformStore() {
   );
 
   const googleLogin = useCallback(async (): Promise<ActionResult<UserAccount>> => {
-    const popup = await signInWithGooglePopup();
-    if (!popup.ok) {
-      return { ok: false, error: popup.cancelled ? '' : popup.error };
+    const oauth = await signInWithSupabaseGoogle();
+    if (!oauth.ok) {
+      return { ok: false, error: oauth.error };
     }
-    const serverRes = await serverFirebaseGoogleLogin(popup.idToken);
-    if (!serverRes.ok) {
-      void signOutFirebaseClient();
-      return { ok: false, error: serverRes.error };
-    }
-    return {
-      ok: true,
-      data: applyServerAuthenticatedUser(serverRes.data.user, {
-        avatarUrl: serverRes.data.picture || popup.photoURL,
-      }),
-    };
-  }, [applyServerAuthenticatedUser]);
+    // Browser redirects to Google OAuth (PKCE), then returns and exchanges session automatically
+    return { ok: false, error: '' };
+  }, []);
 
   const revokeAllMySessions = useCallback(async (): Promise<ActionResult<{ revokedCount: number }>> => {
-    const res = await serverRevokeAllMySessions();
+    const sess = await getSupabaseCurrentSession();
+    const res = await serverRevokeAllMySessions(sess?.access_token);
     if (!res.ok) {
       return { ok: false, error: res.error };
     }
-    void signOutFirebaseClient();
+    await signOutSupabaseClient('global');
     if (currentUser) {
       const now = new Date().toISOString();
       const log = createAuditEntry(
@@ -565,7 +616,7 @@ export function usePlatformStore() {
 
   const logout = useCallback(() => {
     void serverLogout();
-    void signOutFirebaseClient();
+    void signOutSupabaseClient('local');
     if (currentUser) {
       const now = new Date().toISOString();
       const browserId = getOrCreateBrowserDeviceId();
@@ -1819,7 +1870,14 @@ export function usePlatformStore() {
       }
       const res = await serverChangePassword(currentPassword, newPassword.trim());
       if (!res.ok) {
-        return { ok: false, error: res.error || 'Modification impossible.' };
+        if (res.code === 'SUPABASE_MANAGED') {
+          const upd = await updateSupabasePassword(newPassword.trim());
+          if (!upd.ok) {
+            return { ok: false, error: upd.error };
+          }
+        } else {
+          return { ok: false, error: res.error || 'Modification impossible.' };
+        }
       }
       setDb((prev) => ({
         ...prev,
