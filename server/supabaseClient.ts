@@ -70,10 +70,19 @@ export function validateSupabaseUrl(rawUrl: string): { ok: boolean; normalized?:
   return { ok: true, normalized: parsed.origin };
 }
 
+function getRawSupabaseUrl(): string {
+  return (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+}
+
 export function getSupabaseStatus(): SupabaseStatus {
-  const url = (process.env.SUPABASE_URL || '').trim();
+  const url = getRawSupabaseUrl();
   const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  const anonKey = (process.env.SUPABASE_ANON_KEY || '').trim();
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    ''
+  ).trim();
   const urlCheck = validateSupabaseUrl(url);
   return {
     configured: Boolean(urlCheck.ok && serviceRoleKey.length > 20),
@@ -97,7 +106,7 @@ function getHeaders(prefer = 'return=minimal'): Record<string, string> | null {
 }
 
 function getValidatedBaseUrl(): string | null {
-  const check = validateSupabaseUrl(process.env.SUPABASE_URL || '');
+  const check = validateSupabaseUrl(getRawSupabaseUrl());
   return check.ok && check.normalized ? check.normalized : null;
 }
 
@@ -120,7 +129,7 @@ async function supabaseRequest(
   if (!safePath) return { ok: false, status: 0 };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 3500);
+  const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 4500);
   try {
     const res = await fetch(`${baseUrl}${safePath}`, {
       method: init.method,
@@ -128,7 +137,10 @@ async function supabaseRequest(
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       signal: controller.signal,
     });
-    if (res.ok && init.prefer?.includes('return=representation')) {
+    if (
+      res.ok &&
+      (init.method === 'GET' || init.prefer?.includes('return=representation'))
+    ) {
       const json = await res.json().catch(() => undefined);
       return { ok: true, status: res.status, json };
     }
@@ -138,6 +150,36 @@ async function supabaseRequest(
   } finally {
     clearTimeout(timer);
   }
+}
+
+export interface SupabaseProfileRow {
+  supabase_uid?: string | null;
+  firebase_uid?: string | null;
+  email: string;
+  display_name: string;
+  handle?: string | null;
+  phone?: string | null;
+  role: 'client' | 'admin';
+  status: 'active' | 'suspended' | 'banned';
+  email_verified?: boolean;
+  suspension_reason?: string | null;
+  auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
+  created_at?: string;
+  updated_at?: string;
+  last_active_at?: string;
+}
+
+export interface SupabaseSessionRow {
+  session_id: string;
+  user_ref: string;
+  role: 'client' | 'admin';
+  token_hash: string;
+  auth_provider: 'local' | 'supabase';
+  ip_masked?: string | null;
+  user_agent_summary?: string | null;
+  created_at?: string;
+  expires_at: string;
+  revoked_at?: string | null;
 }
 
 export async function logSecurityEventToSupabase(event: {
@@ -157,21 +199,61 @@ export async function logSecurityEventToSupabase(event: {
   return res.ok;
 }
 
+export async function fetchProfileFromSupabase(query: {
+  supabaseUid?: string;
+  email?: string;
+}): Promise<SupabaseProfileRow | null> {
+  if (!getSupabaseStatus().configured) return null;
+  const select =
+    'supabase_uid,firebase_uid,email,display_name,handle,phone,role,status,email_verified,suspension_reason,auth_provider,created_at,updated_at,last_active_at';
+  let filter = '';
+  if (query.supabaseUid && query.supabaseUid.trim()) {
+    filter = `supabase_uid=eq.${encodeURIComponent(query.supabaseUid.trim())}`;
+  } else if (query.email && query.email.trim()) {
+    filter = `email=eq.${encodeURIComponent(query.email.trim().toLowerCase())}`;
+  } else {
+    return null;
+  }
+  const res = await supabaseRequest(
+    `/rest/v1/profiles?select=${select}&${filter}&limit=1`,
+    { method: 'GET' },
+  );
+  if (!res.ok || !Array.isArray(res.json) || res.json.length === 0) return null;
+  const row = res.json[0] as SupabaseProfileRow;
+  if (!row?.email) return null;
+  return {
+    ...row,
+    email: row.email.trim().toLowerCase(),
+    role: row.role === 'admin' ? 'admin' : 'client',
+    status:
+      row.status === 'suspended' || row.status === 'banned' ? row.status : 'active',
+  };
+}
+
 export async function upsertProfileInSupabase(profile: {
   supabase_uid?: string | null;
   firebase_uid?: string | null;
   email: string;
   display_name: string;
+  handle?: string | null;
+  phone?: string | null;
   role: 'client' | 'admin';
   status: 'active' | 'suspended' | 'banned';
   email_verified?: boolean;
   auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
 }): Promise<boolean> {
-  const conflictTarget = profile.supabase_uid ? 'supabase_uid' : 'email';
-  const res = await supabaseRequest(`/rest/v1/profiles?on_conflict=${conflictTarget}`, {
+  // Always conflict on `email` (full UNIQUE constraint); idx_profiles_supabase_uid_unique is partial
+  // and PostgREST/PostgreSQL rejects ON CONFLICT targeting partial unique indexes.
+  const payload: Record<string, unknown> = {
+    ...profile,
+    email: profile.email.trim().toLowerCase(),
+  };
+  if (payload.handle === undefined) delete payload.handle;
+  if (payload.phone === undefined) delete payload.phone;
+  const res = await supabaseRequest('/rest/v1/profiles?on_conflict=email', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
-    body: profile,
+    body: payload,
   });
   return res.ok;
 }
@@ -192,6 +274,51 @@ export async function upsertSessionInSupabase(session: {
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: session,
   });
+  return res.ok;
+}
+
+export async function lookupSessionInSupabase(
+  tokenHash: string,
+): Promise<SupabaseSessionRow | null> {
+  if (!getSupabaseStatus().configured || !/^[a-f0-9]{64}$/i.test(tokenHash)) return null;
+  const select =
+    'session_id,user_ref,role,token_hash,auth_provider,ip_masked,user_agent_summary,created_at,expires_at,revoked_at';
+  const res = await supabaseRequest(
+    `/rest/v1/user_sessions?select=${select}&token_hash=eq.${encodeURIComponent(tokenHash)}&limit=1`,
+    { method: 'GET' },
+  );
+  if (!res.ok || !Array.isArray(res.json) || res.json.length === 0) return null;
+  const row = res.json[0] as SupabaseSessionRow;
+  if (!row?.session_id || !row?.user_ref || row.revoked_at) return null;
+  if (!row.expires_at || new Date(row.expires_at).getTime() <= Date.now()) return null;
+  return {
+    ...row,
+    role: row.role === 'admin' ? 'admin' : 'client',
+    auth_provider: row.auth_provider === 'supabase' ? 'supabase' : 'local',
+  };
+}
+
+export async function revokeSessionInSupabase(tokenHash: string): Promise<boolean> {
+  if (!getSupabaseStatus().configured || !/^[a-f0-9]{64}$/i.test(tokenHash)) return false;
+  const res = await supabaseRequest(
+    `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
+    {
+      method: 'PATCH',
+      body: { revoked_at: new Date().toISOString() },
+    },
+  );
+  return res.ok;
+}
+
+export async function revokeAllUserSessionsInSupabase(userRef: string): Promise<boolean> {
+  if (!getSupabaseStatus().configured || !userRef.trim()) return false;
+  const res = await supabaseRequest(
+    `/rest/v1/user_sessions?user_ref=eq.${encodeURIComponent(userRef.trim())}&revoked_at=is.null`,
+    {
+      method: 'PATCH',
+      body: { revoked_at: new Date().toISOString() },
+    },
+  );
   return res.ok;
 }
 
@@ -234,4 +361,3 @@ export async function checkSharedRateLimitInSupabase(input: {
   if (typeof row.allowed !== 'boolean') return null;
   return { allowed: row.allowed, count: Number(row.hit_count ?? 0) };
 }
-

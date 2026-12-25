@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   BuildLogEntry,
@@ -10,7 +11,12 @@ import type {
   SourceTreeManifest,
 } from './buildTypes.ts';
 
-export const STORAGE_ROOT = path.resolve(process.cwd(), 'storage');
+const IS_READONLY_SERVERLESS = Boolean(
+  process.env.VERCEL === '1' || process.env.AWS_LAMBDA_FUNCTION_NAME,
+);
+export const STORAGE_ROOT = IS_READONLY_SERVERLESS
+  ? path.join(os.tmpdir(), 'djassa-storage')
+  : path.resolve(process.cwd(), 'storage');
 export const BUILDS_ROOT = path.join(STORAGE_ROOT, 'builds');
 export const SOURCES_ROOT = path.join(STORAGE_ROOT, 'sources');
 export const QUEUE_ARCHIVES_ROOT = path.join(STORAGE_ROOT, 'queue-archives');

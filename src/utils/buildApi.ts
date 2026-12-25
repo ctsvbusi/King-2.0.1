@@ -1262,10 +1262,14 @@ export async function serverLogin(
       error?: string;
     };
     if (!res.ok || !data.user) {
+      const fallbackError =
+        res.status === 404 || res.status >= 500
+          ? `Service d’authentification indisponible (HTTP ${res.status}).`
+          : 'Adresse e-mail ou mot de passe incorrect.';
       return {
         ok: false,
         code: data.code,
-        error: data.error || 'Adresse e-mail ou mot de passe incorrect.',
+        error: data.error || fallbackError,
       };
     }
     if (data.token) setApiAuthToken(data.token);
@@ -1303,11 +1307,15 @@ export async function serverRegister(input: {
       error?: string;
     };
     if (!res.ok || !data.user) {
+      const fallbackError =
+        res.status === 404 || res.status >= 500
+          ? `Service d’authentification indisponible (HTTP ${res.status}).`
+          : 'Impossible de créer ce compte pour le moment.';
       return {
         ok: false,
         code: data.code,
         captchaRequired: Boolean(data.captchaRequired),
-        error: data.error || 'Impossible de créer ce compte pour le moment.',
+        error: data.error || fallbackError,
       };
     }
     if (data.token) setApiAuthToken(data.token);

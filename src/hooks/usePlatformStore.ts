@@ -431,10 +431,19 @@ export function usePlatformStore() {
 
   // Automatic Supabase Auth OAuth PKCE callback & session exchange (runs silently on return from Google)
   const exchangingTokenRef = useRef<string | null>(null);
+  const suppressAutoExchangeRef = useRef(false);
   useEffect(() => {
     let cancelled = false;
     const exchangeSession = async (accessToken: string | undefined) => {
-      if (!accessToken || cancelled || isSupabaseRecoveryPending() || exchangingTokenRef.current === accessToken) return;
+      if (
+        !accessToken ||
+        cancelled ||
+        suppressAutoExchangeRef.current ||
+        isSupabaseRecoveryPending() ||
+        exchangingTokenRef.current === accessToken
+      ) {
+        return;
+      }
       exchangingTokenRef.current = accessToken;
       const res = await serverSupabaseLogin(accessToken, getSupabaseRememberMode());
       if (cancelled) return;
@@ -479,8 +488,10 @@ export function usePlatformStore() {
       // 1) Try native Supabase Auth Email/Password first (enforces email_confirmed_at)
       const sbRes = await signInWithSupabaseEmail(normalized, password);
       if (sbRes.ok) {
+        exchangingTokenRef.current = sbRes.accessToken;
         const exchange = await serverSupabaseLogin(sbRes.accessToken, rememberMe);
         if (!exchange.ok) {
+          exchangingTokenRef.current = null;
           void signOutSupabaseClient();
           return { ok: false, code: exchange.code, error: exchange.error };
         }
@@ -541,11 +552,16 @@ export function usePlatformStore() {
       const activeUser = applyServerAuthenticatedUser(serverRes.data.user);
 
       // Best-effort silent hydration of the browser Supabase Auth client for future password updates
-      void signInWithSupabaseEmail(normalized, input.password).then((sbRes) => {
-        if (sbRes.ok) {
-          exchangingTokenRef.current = sbRes.accessToken;
-        }
-      });
+      suppressAutoExchangeRef.current = true;
+      void signInWithSupabaseEmail(normalized, input.password)
+        .then((sbRes) => {
+          if (sbRes.ok) {
+            exchangingTokenRef.current = sbRes.accessToken;
+          }
+        })
+        .finally(() => {
+          suppressAutoExchangeRef.current = false;
+        });
 
       return { ok: true, data: activeUser };
     },

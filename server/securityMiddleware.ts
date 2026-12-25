@@ -3,18 +3,24 @@ import type { NextFunction, Request, Response } from 'express';
 import {
   addRiskSignal,
   createBlockRecord,
+  findAccountById,
+  findAccountBySupabaseUid,
   getIpRiskScore,
   hashIpKey,
   isEntityBlocked,
   recordSecurityEvent,
   sha256Hex,
+  upsertAccount,
   verifyServerSessionToken,
   type ServerAccountRecord,
   type ServerSessionRecord,
 } from './securityStore.ts';
 import { verifySupabaseAccessToken } from './supabaseAuthVerifier.ts';
-import { findAccountBySupabaseUid } from './securityStore.ts';
-import { logSecurityEventToSupabase } from './supabaseClient.ts';
+import {
+  fetchProfileFromSupabase,
+  logSecurityEventToSupabase,
+  lookupSessionInSupabase,
+} from './supabaseClient.ts';
 
 // ---------- Secrets & signing keys (env first, CSPRNG in-memory fallback) ----------
 
@@ -60,7 +66,11 @@ export const SESSION_COOKIE_NAME = 'djassa_session';
  */
 export function parseTrustProxySetting(): boolean | number | string {
   const raw = (process.env.TRUST_PROXY || '').trim();
-  if (!raw || raw.toLowerCase() === 'false' || raw === '0') {
+  if (!raw) {
+    // Vercel sits behind a single edge reverse proxy providing X-Forwarded-Proto & X-Forwarded-For
+    return process.env.VERCEL === '1' ? 1 : false;
+  }
+  if (raw.toLowerCase() === 'false' || raw === '0') {
     return false;
   }
   if (/^\d+$/.test(raw)) {
@@ -243,6 +253,12 @@ function getAllowedHostSet(req: Request): Set<string> {
       } catch {
         allowed.add(trimmed.toLowerCase());
       }
+    }
+  }
+  for (const vercelHost of [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]) {
+    if (typeof vercelHost === 'string' && vercelHost.trim()) {
+      const cleaned = vercelHost.trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+      if (cleaned) allowed.add(cleaned);
     }
   }
   return allowed;
@@ -707,6 +723,120 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
           rawToken: token,
         };
       }
+      next();
+      return;
+    }
+
+    // Serverless cold-start fallback: look up hashed session & profile strictly server-side in Supabase
+    const tokenHash = sha256Hex(token);
+    const remoteSess = await lookupSessionInSupabase(tokenHash);
+    if (remoteSess && !isEntityBlocked('session', remoteSess.session_id)) {
+      let account = findAccountById(remoteSess.user_ref);
+      if (!account && remoteSess.user_ref.startsWith('user_sb_')) {
+        // Hydrate from Supabase profiles is not possible by hashed id alone; keep minimal server-verified context
+        const nowIso = new Date().toISOString();
+        const remoteRole = remoteSess.role === 'admin' ? 'admin' : 'client';
+        if (!isEntityBlocked('user', remoteSess.user_ref)) {
+          req.authCtx = {
+            userId: remoteSess.user_ref,
+            email: '',
+            name: 'Utilisateur',
+            role: remoteRole,
+            authProvider: remoteSess.auth_provider,
+            authSource: source,
+            emailVerified: true,
+            session: {
+              id: remoteSess.session_id,
+              userId: remoteSess.user_ref,
+              role: remoteRole,
+              tokenHash: remoteSess.token_hash,
+              authProvider: remoteSess.auth_provider,
+              ipMasked: remoteSess.ip_masked || 'inconnue',
+              userAgentSummary: remoteSess.user_agent_summary || 'Navigateur',
+              deviceFingerprint: '',
+              createdAt: remoteSess.created_at || nowIso,
+              lastSeenAt: nowIso,
+              expiresAt: remoteSess.expires_at,
+            },
+            account: null,
+            rawToken: token,
+          };
+        }
+      } else if (account && account.status === 'active' && !isEntityBlocked('user', account.id)) {
+        req.authCtx = {
+          userId: account.id,
+          email: account.email,
+          name: account.name,
+          role: account.role,
+          authProvider: remoteSess.auth_provider,
+          authSource: source,
+          emailVerified: account.emailVerified,
+          session: {
+            id: remoteSess.session_id,
+            userId: account.id,
+            role: account.role,
+            tokenHash: remoteSess.token_hash,
+            authProvider: remoteSess.auth_provider,
+            ipMasked: remoteSess.ip_masked || 'inconnue',
+            userAgentSummary: remoteSess.user_agent_summary || 'Navigateur',
+            deviceFingerprint: '',
+            createdAt: remoteSess.created_at || new Date().toISOString(),
+            lastSeenAt: new Date().toISOString(),
+            expiresAt: remoteSess.expires_at,
+          },
+          account,
+          rawToken: token,
+        };
+      } else if (!account && remoteSess.user_ref.includes('@')) {
+        const remoteProfile = await fetchProfileFromSupabase({ email: remoteSess.user_ref });
+        if (remoteProfile && remoteProfile.status === 'active') {
+          const nowIso = new Date().toISOString();
+          const hydrated: ServerAccountRecord = {
+            id: remoteProfile.supabase_uid
+              ? `user_sb_${sha256Hex(remoteProfile.supabase_uid).slice(0, 12)}`
+              : `user_${sha256Hex(remoteProfile.email).slice(0, 12)}`,
+            supabaseUid: remoteProfile.supabase_uid || undefined,
+            name: remoteProfile.display_name || remoteProfile.email.split('@')[0],
+            handle: remoteProfile.handle || '@client',
+            phone: remoteProfile.phone || undefined,
+            email: remoteProfile.email,
+            role: remoteProfile.role,
+            status: remoteProfile.status,
+            passwordHash: '',
+            emailVerified: Boolean(remoteProfile.email_verified),
+            createdAt: remoteProfile.created_at || nowIso,
+            updatedAt: remoteProfile.updated_at || nowIso,
+            lastActiveAt: nowIso,
+          };
+          account = upsertAccount(hydrated);
+          if (!isEntityBlocked('user', account.id)) {
+            req.authCtx = {
+              userId: account.id,
+              email: account.email,
+              name: account.name,
+              role: account.role,
+              authProvider: remoteSess.auth_provider,
+              authSource: source,
+              emailVerified: account.emailVerified,
+              session: {
+                id: remoteSess.session_id,
+                userId: account.id,
+                role: account.role,
+                tokenHash: remoteSess.token_hash,
+                authProvider: remoteSess.auth_provider,
+                ipMasked: remoteSess.ip_masked || 'inconnue',
+                userAgentSummary: remoteSess.user_agent_summary || 'Navigateur',
+                deviceFingerprint: '',
+                createdAt: remoteSess.created_at || nowIso,
+                lastSeenAt: nowIso,
+                expiresAt: remoteSess.expires_at,
+              },
+              account,
+              rawToken: token,
+            };
+          }
+        }
+      }
     }
     next();
     return;
@@ -716,7 +846,32 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
   if (token.split('.').length === 3) {
     const sb = await verifySupabaseAccessToken(token);
     if (sb.ok) {
-      const profile = findAccountBySupabaseUid(sb.payload.uid);
+      let profile = findAccountBySupabaseUid(sb.payload.uid);
+      if (!profile) {
+        const remoteProfile = await fetchProfileFromSupabase({
+          supabaseUid: sb.payload.uid,
+          email: sb.payload.email,
+        });
+        if (remoteProfile) {
+          const nowIso = new Date().toISOString();
+          profile = upsertAccount({
+            id: `user_sb_${sha256Hex(sb.payload.uid).slice(0, 12)}`,
+            supabaseUid: sb.payload.uid,
+            name: remoteProfile.display_name || sb.payload.name || 'Utilisateur',
+            handle: remoteProfile.handle || '@client',
+            phone: remoteProfile.phone || sb.payload.phone,
+            email: remoteProfile.email,
+            role: remoteProfile.role,
+            status: remoteProfile.status,
+            passwordHash: '',
+            emailVerified: Boolean(remoteProfile.email_verified || sb.payload.emailVerified),
+            suspensionReason: remoteProfile.suspension_reason || undefined,
+            createdAt: remoteProfile.created_at || nowIso,
+            updatedAt: remoteProfile.updated_at || nowIso,
+            lastActiveAt: nowIso,
+          });
+        }
+      }
       if (profile && profile.status === 'active' && !isEntityBlocked('user', profile.id)) {
         req.authCtx = {
           userId: profile.id,

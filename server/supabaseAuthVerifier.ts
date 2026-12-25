@@ -318,9 +318,26 @@ export async function verifySupabaseUserPassword(
   email: string,
   password: string,
 ): Promise<boolean> {
+  const res = await verifySupabaseUserPasswordWithUser(email, password);
+  return res.ok;
+}
+
+/**
+ * Verifies email + password against Supabase Auth strictly server-side (non-persisting)
+ * and returns the verified identity payload so POST /api/auth/login works cleanly even on
+ * stateless serverless cold starts (Vercel).
+ */
+export async function verifySupabaseUserPasswordWithUser(
+  email: string,
+  password: string,
+): Promise<
+  | { ok: true; payload: VerifiedSupabasePayload }
+  | { ok: false; code: 'NOT_CONFIGURED' | 'EMAIL_NOT_VERIFIED' | 'INVALID_CREDENTIALS' | 'RATE_LIMITED' | 'UNAVAILABLE' }
+> {
   const url = getConfiguredSupabaseUrl();
   const apiKey = getVerifyApiKey();
-  if (!url || !apiKey || !email || !password) return false;
+  if (!url || !apiKey) return { ok: false, code: 'NOT_CONFIGURED' };
+  if (!email || !password) return { ok: false, code: 'INVALID_CREDENTIALS' };
   try {
     const tempClient = createClient(url, apiKey, {
       auth: {
@@ -333,9 +350,57 @@ export async function verifySupabaseUserPassword(
       email: email.trim().toLowerCase(),
       password,
     });
-    return Boolean(!error && data?.user?.id);
+    if (error || !data?.user?.id) {
+      const msg = `${error?.code || ''} ${error?.message || ''}`.toLowerCase();
+      if (msg.includes('email not confirmed')) {
+        return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
+      }
+      if (msg.includes('rate limit') || msg.includes('too many')) {
+        return { ok: false, code: 'RATE_LIMITED' };
+      }
+      return { ok: false, code: 'INVALID_CREDENTIALS' };
+    }
+    const user = data.user;
+    const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
+    const appMeta = (user.app_metadata ?? {}) as Record<string, unknown>;
+    const nameCandidate =
+      typeof meta.full_name === 'string' && meta.full_name.trim()
+        ? meta.full_name.trim()
+        : typeof meta.name === 'string' && meta.name.trim()
+          ? meta.name.trim()
+          : undefined;
+    return {
+      ok: true,
+      payload: {
+        uid: user.id,
+        email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : email.trim().toLowerCase(),
+        emailVerified: Boolean(user.email_confirmed_at),
+        name: nameCandidate,
+        firstName:
+          typeof meta.first_name === 'string' && meta.first_name.trim()
+            ? meta.first_name.trim().slice(0, 50)
+            : undefined,
+        lastName:
+          typeof meta.last_name === 'string' && meta.last_name.trim()
+            ? meta.last_name.trim().slice(0, 50)
+            : undefined,
+        phone:
+          typeof meta.phone === 'string' && meta.phone.trim()
+            ? meta.phone.trim().slice(0, 24)
+            : typeof user.phone === 'string' && user.phone.trim()
+              ? user.phone.trim().slice(0, 24)
+              : undefined,
+        picture:
+          typeof meta.avatar_url === 'string' && meta.avatar_url.startsWith('https://')
+            ? meta.avatar_url
+            : typeof meta.picture === 'string' && meta.picture.startsWith('https://')
+              ? meta.picture
+              : undefined,
+        signInProvider: typeof appMeta.provider === 'string' ? appMeta.provider : undefined,
+      },
+    };
   } catch {
-    return false;
+    return { ok: false, code: 'UNAVAILABLE' };
   }
 }
 

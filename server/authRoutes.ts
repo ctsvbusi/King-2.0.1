@@ -55,14 +55,19 @@ import {
   verifySupabaseAccessToken,
   verifySupabaseEmailOtp,
   verifySupabaseUserPassword,
+  verifySupabaseUserPasswordWithUser,
 } from './supabaseAuthVerifier.ts';
 import {
+  fetchProfileFromSupabase,
   getSupabaseStatus,
   logSecurityEventToSupabase,
+  revokeAllUserSessionsInSupabase,
+  revokeSessionInSupabase,
   upsertBlockInSupabase,
   upsertProfileInSupabase,
   upsertSessionInSupabase,
 } from './supabaseClient.ts';
+import { sha256Hex } from './securityStore.ts';
 import { isTurnstileConfigured, verifyTurnstileToken } from './turnstile.ts';
 import type { Express } from 'express';
 
@@ -152,28 +157,35 @@ export function ensureBootstrapAccounts(): void {
   }
 }
 
-function syncSessionBestEffort(session: {
-  id: string;
-  userId: string;
-  role: 'client' | 'admin';
-  tokenHash: string;
-  authProvider: 'local' | 'supabase';
-  ipMasked: string;
-  userAgentSummary: string;
-  expiresAt: string;
-  revokedAt?: string;
-}): void {
-  void upsertSessionInSupabase({
-    session_id: session.id,
-    user_ref: session.userId,
-    role: session.role,
-    token_hash: session.tokenHash,
-    auth_provider: session.authProvider,
-    ip_masked: session.ipMasked,
-    user_agent_summary: session.userAgentSummary,
-    expires_at: session.expiresAt,
-    revoked_at: session.revokedAt ?? null,
-  });
+async function syncSessionBestEffort(
+  session: {
+    id: string;
+    userId: string;
+    role: 'client' | 'admin';
+    tokenHash: string;
+    authProvider: 'local' | 'supabase';
+    ipMasked: string;
+    userAgentSummary: string;
+    expiresAt: string;
+    revokedAt?: string;
+  },
+  userEmail?: string,
+): Promise<void> {
+  try {
+    await upsertSessionInSupabase({
+      session_id: session.id,
+      user_ref: userEmail ? userEmail.trim().toLowerCase() : session.userId,
+      role: session.role,
+      token_hash: session.tokenHash,
+      auth_provider: session.authProvider,
+      ip_masked: session.ipMasked,
+      user_agent_summary: session.userAgentSummary,
+      expires_at: session.expiresAt,
+      revoked_at: session.revokedAt ?? null,
+    });
+  } catch {
+    // Non-blocking fallback when Supabase user_sessions table is not yet migrated
+  }
 }
 
 export function registerAuthAndSecurityRoutes(app: Express): void {
@@ -263,7 +275,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         maxIpSends: OTP_POLICY.maxIpSends,
         maxVerifyAttempts: OTP_POLICY.maxVerifyAttempts,
       },
-      adminSetupRequired: !getEnvAdminPassword() && !isAdminClaimed() && !isDemoAuthAllowed(),
+      adminSetupRequired:
+        !getEnvAdminPassword() &&
+        !isAdminClaimed() &&
+        !isDemoAuthAllowed() &&
+        !isSupabaseAuthVerifierConfigured(),
     });
   });
 
@@ -398,32 +414,65 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         };
         upsertAccount(account);
       } else {
-        isNewAccount = true;
-        const displayName = (sb.name || cleanEmail.split('@')[0] || 'Utilisateur').trim().slice(0, 80);
+        // Check Supabase profiles first so cold serverless instances preserve existing role/status (never downgrade an admin!)
+        const remoteProfile = await fetchProfileFromSupabase({
+          supabaseUid: sb.uid,
+          email: cleanEmail,
+        });
+        const displayName = (
+          remoteProfile?.display_name ||
+          sb.name ||
+          cleanEmail.split('@')[0] ||
+          'Utilisateur'
+        )
+          .trim()
+          .slice(0, 80);
         const rawHandle = displayName
           .toLowerCase()
           .normalize('NFD')
           .replace(/[\u0300-\u036f]/g, '')
           .replace(/[^a-z0-9]+/g, '.')
           .replace(/^\.+|\.+$/g, '');
-        // CRITICAL: Role strictly hardcoded to 'client' server-side (never read from metadata)
-        account = {
-          id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
-          supabaseUid: sb.uid,
-          name: displayName,
-          firstName: sb.firstName,
-          lastName: sb.lastName,
-          phone: sb.phone,
-          handle: `@${rawHandle || 'client'}`,
-          email: cleanEmail,
-          role: 'client',
-          status: 'active',
-          passwordHash: '', // External Supabase identity (cannot log in with empty local password)
-          emailVerified: true,
-          createdAt: now,
-          updatedAt: now,
-          lastActiveAt: now,
-        };
+        if (remoteProfile) {
+          account = {
+            id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+            supabaseUid: sb.uid,
+            name: displayName,
+            firstName: sb.firstName,
+            lastName: sb.lastName,
+            phone: remoteProfile.phone || sb.phone,
+            handle: remoteProfile.handle || `@${rawHandle || 'client'}`,
+            email: remoteProfile.email || cleanEmail,
+            role: remoteProfile.role, // Server-authoritative role from Supabase profiles table
+            status: remoteProfile.status,
+            suspensionReason: remoteProfile.suspension_reason || undefined,
+            passwordHash: '',
+            emailVerified: true,
+            createdAt: remoteProfile.created_at || now,
+            updatedAt: now,
+            lastActiveAt: now,
+          };
+        } else {
+          isNewAccount = true;
+          // CRITICAL: Role strictly hardcoded to 'client' server-side (never read from metadata)
+          account = {
+            id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+            supabaseUid: sb.uid,
+            name: displayName,
+            firstName: sb.firstName,
+            lastName: sb.lastName,
+            phone: sb.phone,
+            handle: `@${rawHandle || 'client'}`,
+            email: cleanEmail,
+            role: 'client',
+            status: 'active',
+            passwordHash: '', // External Supabase identity (cannot log in with empty local password)
+            emailVerified: true,
+            createdAt: now,
+            updatedAt: now,
+            lastActiveAt: now,
+          };
+        }
         upsertAccount(account);
       }
     } else {
@@ -468,10 +517,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    void upsertProfileInSupabase({
+    await upsertProfileInSupabase({
       supabase_uid: sb.uid,
       email: account.email,
       display_name: account.name,
+      handle: account.handle,
+      phone: account.phone ?? null,
       role: account.role,
       status: account.status,
       email_verified: true,
@@ -523,7 +574,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       reason: ev.reason,
     });
 
-    syncSessionBestEffort(session);
+    await syncSessionBestEffort(session, account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -625,8 +676,109 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    const account = findAccountByEmail(cleanEmail);
-    const valid = account ? verifyPassword(cleanPass, account.passwordHash) : false;
+    let account = findAccountByEmail(cleanEmail);
+    let valid = account ? verifyPassword(cleanPass, account.passwordHash) : false;
+    let authProvider: 'local' | 'supabase' = 'local';
+
+    // Serverless-safe fallback: if no local password match, verify credentials directly against Supabase Auth
+    if (!valid && isSupabaseAuthVerifierConfigured() && (!account || !account.passwordHash)) {
+      const sbCheck = await verifySupabaseUserPasswordWithUser(cleanEmail, cleanPass);
+      if (sbCheck.ok) {
+        const sb = sbCheck.payload;
+        if (!sb.emailVerified) {
+          recordSecurityEvent({
+            eventType: 'access_denied',
+            userEmail: cleanEmail,
+            ip,
+            endpoint: req.path,
+            method: req.method,
+            riskScore: 15,
+            decision: 'denied',
+            reason: 'Connexion refusée : adresse e-mail Supabase non vérifiée.',
+          });
+          res.status(403).json({
+            code: 'EMAIL_NOT_VERIFIED',
+            error:
+              'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
+          });
+          return;
+        }
+        const nowIso = new Date().toISOString();
+        const remoteProfile = await fetchProfileFromSupabase({
+          supabaseUid: sb.uid,
+          email: cleanEmail,
+        });
+        const displayName = (
+          account?.name ||
+          remoteProfile?.display_name ||
+          sb.name ||
+          cleanEmail.split('@')[0] ||
+          'Utilisateur'
+        )
+          .trim()
+          .slice(0, 80);
+        const rawHandle = displayName
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9]+/g, '.')
+          .replace(/^\.+|\.+$/g, '');
+        // Strictly preserve existing server role/status; default brand new accounts to 'client'
+        account = account
+          ? {
+              ...account,
+              supabaseUid: account.supabaseUid || sb.uid,
+              emailVerified: true,
+              phone: account.phone || remoteProfile?.phone || sb.phone,
+              updatedAt: nowIso,
+              lastActiveAt: nowIso,
+            }
+          : {
+              id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+              supabaseUid: sb.uid,
+              name: displayName,
+              firstName: sb.firstName,
+              lastName: sb.lastName,
+              phone: remoteProfile?.phone || sb.phone,
+              handle: remoteProfile?.handle || `@${rawHandle || 'client'}`,
+              email: remoteProfile?.email || cleanEmail,
+              role: remoteProfile?.role || 'client',
+              status: remoteProfile?.status || 'active',
+              suspensionReason: remoteProfile?.suspension_reason || undefined,
+              passwordHash: '',
+              emailVerified: true,
+              createdAt: remoteProfile?.created_at || nowIso,
+              updatedAt: nowIso,
+              lastActiveAt: nowIso,
+            };
+        upsertAccount(account);
+        await upsertProfileInSupabase({
+          supabase_uid: sb.uid,
+          email: account.email,
+          display_name: account.name,
+          handle: account.handle,
+          phone: account.phone ?? null,
+          role: account.role,
+          status: account.status,
+          email_verified: true,
+          auth_provider: 'supabase',
+        });
+        valid = true;
+        authProvider = 'supabase';
+      } else if (sbCheck.code === 'EMAIL_NOT_VERIFIED') {
+        res.status(403).json({
+          code: 'EMAIL_NOT_VERIFIED',
+          error:
+            'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
+        });
+        return;
+      } else if (sbCheck.code === 'RATE_LIMITED') {
+        res.status(429).json({
+          error: 'Trop de tentatives détectées. Patientez quelques minutes avant de réessayer.',
+        });
+        return;
+      }
+    }
 
     if (!account || !valid) {
       const { score } = addRiskSignal(ip, 15, 'auth_login_failed');
@@ -720,7 +872,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     const { rawToken, session, isNewDevice } = createServerSession({
       userId: account.id,
       role: account.role,
-      authProvider: 'local',
+      authProvider,
       ip,
       userAgent: ua,
       ttlHours: localTtlHours,
@@ -744,7 +896,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         : 'Connexion réussie.',
     });
 
-    syncSessionBestEffort(session);
+    await syncSessionBestEffort(session, account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -821,8 +973,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    // Strict server-side duplicate email check (never overwrite or recreate an existing account)
-    if (findAccountByEmail(email)) {
+    // Strict server-side duplicate email check (local store + Supabase profiles when configured)
+    const localDup = findAccountByEmail(email);
+    const remoteDup = !localDup && getSupabaseStatus().configured
+      ? await fetchProfileFromSupabase({ email })
+      : null;
+    if (localDup || remoteDup) {
       recordSecurityEvent({
         eventType: 'auth_register_failed',
         userEmail: email,
@@ -916,10 +1072,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       lastActiveAt: now,
     };
     upsertAccount(account);
-    void upsertProfileInSupabase({
+    await upsertProfileInSupabase({
       supabase_uid: account.supabaseUid || null,
       email: account.email,
       display_name: account.name,
+      handle: account.handle,
+      phone: account.phone ?? null,
       role: 'client',
       status: 'active',
       email_verified: true,
@@ -935,7 +1093,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       userAgent: String(req.headers['user-agent'] || ''),
       ttlHours,
     });
-    syncSessionBestEffort(session);
+    await syncSessionBestEffort(session, account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
 
     const ev = recordSecurityEvent({
@@ -1405,7 +1563,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   });
 
   // Sliding session renewal (rotates token & refreshes HttpOnly cookie)
-  app.post('/api/auth/refresh', requireSafeOriginHeader, requireAuth, (req: Request, res: Response) => {
+  app.post('/api/auth/refresh', requireSafeOriginHeader, requireAuth, async (req: Request, res: Response) => {
     const ctx = req.authCtx!;
     if (ctx.authProvider !== 'local' || !ctx.account) {
       res.status(400).json({ error: 'Le renouvellement de jeton est géré par Supabase Auth.' });
@@ -1418,6 +1576,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     }
     if (ctx.rawToken.startsWith('ky_')) {
       revokeSessionByRawToken(ctx.rawToken, 'Renouvellement de session');
+      await revokeSessionInSupabase(sha256Hex(ctx.rawToken));
     }
     const { rawToken, session } = createServerSession({
       userId: ctx.account.id,
@@ -1426,7 +1585,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       ip: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
     });
-    syncSessionBestEffort(session);
+    await syncSessionBestEffort(session, ctx.account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -1439,10 +1598,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   });
 
   // Logout (revokes server session token & clears HttpOnly cookie)
-  app.post('/api/auth/logout', requireSafeOriginHeader, (req: Request, res: Response) => {
+  app.post('/api/auth/logout', requireSafeOriginHeader, async (req: Request, res: Response) => {
     const ctx = req.authCtx;
     if (ctx?.rawToken && ctx.rawToken.startsWith('ky_')) {
       revokeSessionByRawToken(ctx.rawToken, 'Déconnexion utilisateur');
+      await revokeSessionInSupabase(sha256Hex(ctx.rawToken));
     }
     clearSessionCookie(req, res);
     if (ctx) {
@@ -1468,6 +1628,10 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     if (ctx.account?.supabaseUid) {
       revokeAllSessionsForUser(ctx.account.supabaseUid, 'Révocation globale demandée par le titulaire');
     }
+    if (ctx.email) {
+      await revokeAllUserSessionsInSupabase(ctx.email);
+    }
+    await revokeAllUserSessionsInSupabase(ctx.userId);
     const { supabaseAccessToken } = (req.body || {}) as { supabaseAccessToken?: unknown };
     if (typeof supabaseAccessToken === 'string' && supabaseAccessToken.length > 40) {
       await revokeSupabaseSessionsGlobal(supabaseAccessToken);
