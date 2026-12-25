@@ -208,6 +208,7 @@ function buildSafeWorkerEnv(): NodeJS.ProcessEnv {
     LANG: 'C.UTF-8',
     CI: 'true',
     NODE_ENV: 'production',
+    NODE_OPTIONS: '--max-old-space-size=1536',
   };
 }
 
@@ -579,19 +580,19 @@ async function startServer() {
   const generalApiLimiter = createRateLimiter({
     name: 'api-general',
     windowMs: 60_000,
-    maxRequests: 240,
+    maxRequests: 360,
     riskPointsOnHit: 10,
   });
   const uploadLimiter = createRateLimiter({
     name: 'zip-upload',
     windowMs: 10 * 60_000,
-    maxRequests: 15,
+    maxRequests: 20,
     riskPointsOnHit: 25,
   });
   const chunkLimiter = createRateLimiter({
     name: 'zip-chunk-upload',
     windowMs: 10 * 60_000,
-    maxRequests: 240,
+    maxRequests: 360,
     riskPointsOnHit: 20,
   });
   const downloadLimiter = createRateLimiter({
@@ -753,7 +754,7 @@ async function startServer() {
     res.json(listQueueJobs());
   });
 
-  const CHUNK_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB per chunk (safely below Cloud Run ~32 MiB HTTP/1.1 ceiling)
+  const CHUNK_UPLOAD_BYTES = 2 * 1024 * 1024; // 2 MB per chunk (fast, resilient, safely below Cloud Run ~32 MiB HTTP/1.1 ceiling)
   const MAX_CHUNK_COUNT = 64;
   const UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000;
   const UPLOAD_SESSIONS_ROOT = path.join(path.resolve(process.cwd(), 'storage'), 'upload-sessions');
@@ -777,6 +778,39 @@ async function startServer() {
   function getUploadSessionDir(uploadId: string): string | null {
     if (!isValidId(uploadId)) return null;
     return resolveConfinedPath(UPLOAD_SESSIONS_ROOT, uploadId);
+  }
+
+  function saveUploadSession(session: ChunkUploadSession): void {
+    chunkSessions.set(session.uploadId, session);
+    const dir = getUploadSessionDir(session.uploadId);
+    if (!dir) return;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'session.json'), JSON.stringify(session), 'utf8');
+    } catch {
+      // ignore persistence fallback failure
+    }
+  }
+
+  function loadUploadSession(uploadId: string): ChunkUploadSession | null {
+    const inMem = chunkSessions.get(uploadId);
+    if (inMem) return inMem;
+    const dir = getUploadSessionDir(uploadId);
+    if (!dir) return null;
+    const metaPath = path.join(dir, 'session.json');
+    if (!fs.existsSync(metaPath)) return null;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ChunkUploadSession;
+      if (!parsed || parsed.uploadId !== uploadId) return null;
+      if (Date.now() - parsed.updatedAtMs > UPLOAD_SESSION_TTL_MS) {
+        cleanupUploadSession(uploadId);
+        return null;
+      }
+      chunkSessions.set(uploadId, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
   }
 
   function cleanupUploadSession(uploadId: string): void {
@@ -1007,7 +1041,7 @@ async function startServer() {
       }
 
       const now = Date.now();
-      chunkSessions.set(uploadId, {
+      saveUploadSession({
         uploadId,
         userId: req.authCtx!.userId,
         fileName: meta.safeFileName,
@@ -1042,7 +1076,7 @@ async function startServer() {
     (req: Request, res: Response) => {
       const uploadId = req.params.uploadId;
       const idx = Number(req.params.index);
-      const session = chunkSessions.get(uploadId);
+      const session = loadUploadSession(uploadId);
       if (!session || session.userId !== req.authCtx?.userId) {
         res.status(404).json({
           errorCode: 'invalid_archive',
@@ -1113,6 +1147,7 @@ async function startServer() {
       }
       session.receivedChunks[idx] = chunkBuf.length;
       session.updatedAtMs = Date.now();
+      saveUploadSession(session);
       const receivedBytes = currentSum + chunkBuf.length;
       res.status(200).json({
         ok: true,
@@ -1131,7 +1166,7 @@ async function startServer() {
     requireAdmin,
     (req: Request, res: Response) => {
       const uploadId = req.params.uploadId;
-      const session = chunkSessions.get(uploadId);
+      const session = loadUploadSession(uploadId);
       if (!session || session.userId !== req.authCtx?.userId) {
         res.status(404).json({
           errorCode: 'invalid_archive',
@@ -1244,7 +1279,7 @@ async function startServer() {
   // Abort & clean up a partial chunked upload session
   app.delete('/api/builds/upload/:uploadId', requireSafeOriginHeader, requireAdmin, (req: Request, res: Response) => {
     const uploadId = req.params.uploadId;
-    const session = chunkSessions.get(uploadId);
+    const session = loadUploadSession(uploadId);
     if (session && session.userId === req.authCtx?.userId) {
       cleanupUploadSession(uploadId);
     }
@@ -1948,8 +1983,8 @@ async function startServer() {
     res.sendFile(archivePath);
   });
 
-  const MAX_INLINE_CSS_ASSET_BYTES = 1.5 * 1024 * 1024;
-  const MAX_INLINE_TOTAL_BYTES = 14 * 1024 * 1024;
+  const MAX_INLINE_CSS_ASSET_BYTES = 2 * 1024 * 1024;
+  const MAX_INLINE_TOTAL_BYTES = 24 * 1024 * 1024;
 
   function resolvePreviewAssetPath(outDir: string, buildId: string, rawRef: string): { target: string; relPath: string } | null {
     const trimmed = rawRef.trim();

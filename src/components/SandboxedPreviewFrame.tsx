@@ -11,7 +11,7 @@ interface SandboxedPreviewFrameProps {
   onLoadError?: (info: { status?: number; message: string }) => void;
 }
 
-const MAX_BRIDGED_ASSET_BYTES = 50 * 1024 * 1024;
+const MAX_BRIDGED_ASSET_BYTES = 60 * 1024 * 1024;
 const MAX_CACHED_INLINE_BUNDLES = 12;
 const assetDataUrlCache = new Map<string, string>();
 const inlineHtmlCache = new Map<string, string>();

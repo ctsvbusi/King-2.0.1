@@ -21,14 +21,14 @@ VALUES
     'klipora-project-archives',
     'klipora-project-archives',
     false,
-    62914560, -- 60 Mo (aligné avec MAX_ARCHIVE_BYTES serveur)
+    68157440, -- 65 MiB (couvre tout fichier annoncé à 60 Mo)
     ARRAY['application/zip', 'application/x-zip-compressed']
   ),
   (
     'klipora-builds',
     'klipora-builds',
     false,
-    62914560, -- 60 Mo
+    68157440, -- 65 MiB
     ARRAY['application/zip', 'application/octet-stream', 'text/html', 'text/css', 'text/javascript', 'application/json', 'image/png', 'image/jpeg', 'image/webp', 'image/svg+xml']
   )
 ON CONFLICT (id) DO UPDATE SET

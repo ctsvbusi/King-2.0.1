@@ -28,11 +28,11 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-// Note: Cloud Run HTTP/1.1 front-end proxy enforces ~32 MiB per single request unless HTTP/2 or chunked upload is used.
-export const MAX_ARCHIVE_BYTES = 60 * 1024 * 1024; // 60 MB compressed
+// Chunked upload handles large archives safely past Cloud Run's ~32 MiB HTTP/1.1 per-request ceiling.
+export const MAX_ARCHIVE_BYTES = 65 * 1024 * 1024; // 65 MiB (covers any file advertised as 60 Mo)
 const MAX_ENTRIES = 5000;
-const MAX_SINGLE_FILE_BYTES = 50 * 1024 * 1024; // 50 MB uncompressed per file
-const MAX_TOTAL_UNCOMPRESSED_BYTES = 350 * 1024 * 1024; // 350 MB total uncompressed
+const MAX_SINGLE_FILE_BYTES = 60 * 1024 * 1024; // 60 MiB uncompressed per file
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 500 * 1024 * 1024; // 500 MiB total uncompressed
 const MAX_LOG_BUFFER_CHARS = 180_000;
 const INSTALL_TIMEOUT_MS = 180_000; // 3 min
 const BUILD_TIMEOUT_MS = 120_000; // 2 min
@@ -897,12 +897,17 @@ async function persistSanitizedProjectSources(
 
     manifestFiles.sort((a, b) => a.path.localeCompare(b.path, 'en'));
 
-    const sanitizedZipBuf = await outZip.generateAsync({
-      type: 'nodebuffer',
-      compression: 'DEFLATE',
-      compressionOptions: { level: 6 },
-    });
-    fs.writeFileSync(srcArchivePath, sanitizedZipBuf);
+    const MAX_REZIP_SOURCE_BYTES = 150 * 1024 * 1024;
+    let hasSourceArchive = false;
+    if (totalBytes <= MAX_REZIP_SOURCE_BYTES) {
+      const sanitizedZipBuf = await outZip.generateAsync({
+        type: 'nodebuffer',
+        compression: totalBytes > 30 * 1024 * 1024 ? 'STORE' : 'DEFLATE',
+        compressionOptions: { level: 1 },
+      });
+      fs.writeFileSync(srcArchivePath, sanitizedZipBuf);
+      hasSourceArchive = true;
+    }
 
     const stats: SourceStats = {
       totalFiles: manifestFiles.length,
@@ -910,7 +915,7 @@ async function persistSanitizedProjectSources(
       textFiles,
       binaryFiles,
       skippedSensitiveCount,
-      hasSourceArchive: true,
+      hasSourceArchive,
     };
 
     saveSourceManifest(build.projectId, build.version, {
@@ -921,7 +926,7 @@ async function persistSanitizedProjectSources(
       totalFiles: manifestFiles.length,
       totalBytes,
       skippedSensitiveCount,
-      hasSourceArchive: true,
+      hasSourceArchive,
       files: manifestFiles,
     });
 

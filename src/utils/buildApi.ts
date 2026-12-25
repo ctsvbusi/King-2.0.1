@@ -11,7 +11,7 @@ import type {
   PublishStatus,
 } from '../types';
 
-export const MAX_ARCHIVE_MB = 60;
+export const MAX_ARCHIVE_MB = 65;
 export const MAX_ARCHIVE_BYTES = MAX_ARCHIVE_MB * 1024 * 1024;
 
 export type BuildErrorOrigin =
@@ -419,8 +419,12 @@ async function readApiResponse<T>(
   return parsed;
 }
 
-const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
-const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export async function uploadArchiveForBuild(
   file: File,
@@ -475,7 +479,8 @@ export async function uploadArchiveForBuild(
 
         let chunkUploaded = false;
         let lastError: unknown = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        const retryDelays = [500, 1500, 3000];
+        for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
           try {
             const chunkRes = await fetch(
               `/api/builds/upload/${encodeURIComponent(session.uploadId)}/chunk/${idx}`,
@@ -486,7 +491,10 @@ export async function uploadArchiveForBuild(
                 body: slice,
               },
             );
-            if (!chunkRes.ok && chunkRes.status >= 500 && attempt === 0) {
+            const isRetryable =
+              chunkRes.status === 429 || chunkRes.status === 502 || chunkRes.status === 503 || chunkRes.status === 504 || chunkRes.status >= 500;
+            if (!chunkRes.ok && isRetryable && attempt < retryDelays.length) {
+              await sleepMs(retryDelays[attempt]);
               continue;
             }
             await readApiResponse(
@@ -498,10 +506,13 @@ export async function uploadArchiveForBuild(
             break;
           } catch (err) {
             lastError = err;
-            if (err instanceof BuildApiError && err.status >= 400 && err.status < 500) {
+            if (err instanceof BuildApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
               throw err;
             }
-            if (attempt === 0) continue;
+            if (attempt < retryDelays.length) {
+              await sleepMs(retryDelays[attempt]);
+              continue;
+            }
           }
         }
         if (!chunkUploaded) {

@@ -26,6 +26,7 @@
   },
   "exclude": [
     "dist",
+    "storage",
     "src/data/adminMockData.ts",
     "src/data/advertisingMockData.ts",
     "src/data/companyMockData.ts",
