@@ -189,18 +189,6 @@ async function syncSessionBestEffort(
   }
 }
 
-function resolveAuthoritativeRole(input: {
-  appRole?: 'admin' | 'client';
-  remoteProfileRole?: 'admin' | 'client';
-  existingLocalRole?: 'admin' | 'client';
-}): 'admin' | 'client' {
-  // Server-controlled Supabase auth.users.raw_app_meta_data.role === 'admin'
-  // is authoritative even when public.profiles is absent or not yet synced.
-  if (input.appRole === 'admin') return 'admin';
-  if (input.remoteProfileRole) return input.remoteProfileRole;
-  return input.existingLocalRole || 'client';
-}
-
 export function registerAuthAndSecurityRoutes(app: Express): void {
   ensureBootstrapAccounts();
 
@@ -426,18 +414,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       const existingByEmail = findAccountByEmail(cleanEmail);
       if (existingByEmail) {
         // Safe account linking because Supabase asserted email_confirmed_at !== null;
-        // honor server-controlled app_metadata.role === 'admin', then Supabase profiles, then local role.
+        // role/status follow Supabase profiles when readable, otherwise preserve existing local role.
         account = {
           ...existingByEmail,
           supabaseUid: sb.uid,
           firstName: existingByEmail.firstName || sb.firstName,
           lastName: existingByEmail.lastName || sb.lastName,
           phone: existingByEmail.phone || remoteProfile?.phone || sb.phone,
-          role: resolveAuthoritativeRole({
-            appRole: sb.appRole,
-            remoteProfileRole: remoteProfile?.role,
-            existingLocalRole: existingByEmail.role,
-          }),
+          role: remoteProfile ? remoteProfile.role : existingByEmail.role,
           status: remoteProfile ? remoteProfile.status : existingByEmail.status,
           suspensionReason: remoteProfile
             ? remoteProfile.suspension_reason || undefined
@@ -472,10 +456,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             phone: remoteProfile.phone || sb.phone,
             handle: remoteProfile.handle || `@${rawHandle || 'client'}`,
             email: remoteProfile.email || cleanEmail,
-            role: resolveAuthoritativeRole({
-              appRole: sb.appRole,
-              remoteProfileRole: remoteProfile.role,
-            }),
+            role: remoteProfile.role, // Server-authoritative role from Supabase profiles table
             status: remoteProfile.status,
             suspensionReason: remoteProfile.suspension_reason || undefined,
             passwordHash: '',
@@ -486,8 +467,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           };
         } else {
           isNewAccount = true;
-          // Role comes exclusively from server-verified app_metadata (raw_app_meta_data),
-          // NEVER from user_metadata or client input; defaults strictly to 'client'.
+          // CRITICAL: Role strictly hardcoded to 'client' server-side (never read from metadata)
           account = {
             id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
             supabaseUid: sb.uid,
@@ -497,7 +477,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             phone: sb.phone,
             handle: `@${rawHandle || 'client'}`,
             email: cleanEmail,
-            role: resolveAuthoritativeRole({ appRole: sb.appRole }),
+            role: 'client',
             status: 'active',
             passwordHash: '', // External Supabase identity (cannot log in with empty local password)
             emailVerified: true,
@@ -523,11 +503,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         firstName: account.firstName || sb.firstName,
         lastName: account.lastName || sb.lastName,
         phone: account.phone || remoteProfile?.phone || sb.phone,
-        role: resolveAuthoritativeRole({
-          appRole: sb.appRole,
-          remoteProfileRole: remoteProfile?.role,
-          existingLocalRole: account.role,
-        }),
+        role: remoteProfile ? remoteProfile.role : account.role,
         status: remoteProfile ? remoteProfile.status : account.status,
         suspensionReason: remoteProfile
           ? remoteProfile.suspension_reason || undefined
@@ -571,10 +547,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         email_verified: true,
         auth_provider: 'supabase',
       },
-      {
-        preserveExistingRole:
-          sb.appRole !== 'admin' && preserveRoleOnUpsert && !remoteProfile && !isNewAccount,
-      },
+      { preserveExistingRole: preserveRoleOnUpsert && !remoteProfile && !isNewAccount },
     );
 
     const sbTtlHours = isRemembered
@@ -776,20 +749,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           .replace(/[^a-z0-9]+/g, '.')
           .replace(/^\.+|\.+$/g, '');
         const isBrandNewSbAccount = !account && !remoteProfile;
-        // Strictly honor server-controlled app_metadata.role === 'admin', then Supabase profiles role;
-        // default brand new accounts to 'client'.
-        const resolvedRole = resolveAuthoritativeRole({
-          appRole: sb.appRole,
-          remoteProfileRole: remoteProfile?.role,
-          existingLocalRole: account?.role,
-        });
+        // Strictly honor authoritative Supabase profiles role/status; default brand new accounts to 'client'
         account = account
           ? {
               ...account,
               supabaseUid: account.supabaseUid || sb.uid,
               emailVerified: true,
               phone: account.phone || remoteProfile?.phone || sb.phone,
-              role: resolvedRole,
+              role: remoteProfile ? remoteProfile.role : account.role,
               status: remoteProfile ? remoteProfile.status : account.status,
               suspensionReason: remoteProfile
                 ? remoteProfile.suspension_reason || undefined
@@ -806,7 +773,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
               phone: remoteProfile?.phone || sb.phone,
               handle: remoteProfile?.handle || `@${rawHandle || 'client'}`,
               email: remoteProfile?.email || cleanEmail,
-              role: resolvedRole,
+              role: remoteProfile?.role || 'client',
               status: remoteProfile?.status || 'active',
               suspensionReason: remoteProfile?.suspension_reason || undefined,
               passwordHash: '',
@@ -828,7 +795,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             email_verified: true,
             auth_provider: 'supabase',
           },
-          { preserveExistingRole: sb.appRole !== 'admin' && !remoteRes.ok && !isBrandNewSbAccount },
+          { preserveExistingRole: !remoteRes.ok && !isBrandNewSbAccount },
         );
         valid = true;
         authProvider = 'supabase';

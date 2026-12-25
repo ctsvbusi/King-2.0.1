@@ -873,16 +873,11 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
         }
       }
       if (profile && profile.status === 'active' && !isEntityBlocked('user', profile.id)) {
-        const effectiveRole: 'admin' | 'client' =
-          sb.payload.appRole === 'admin' ? 'admin' : profile.role;
-        if (profile.role !== effectiveRole) {
-          profile = upsertAccount({ ...profile, role: effectiveRole });
-        }
         req.authCtx = {
           userId: profile.id,
           email: profile.email,
           name: profile.name,
-          role: effectiveRole,
+          role: profile.role,
           authProvider: 'supabase',
           authSource: source,
           emailVerified: sb.payload.emailVerified,
@@ -890,15 +885,12 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
           rawToken: token,
         };
       } else if (!profile && sb.payload.emailVerified) {
-        // Valid verified Supabase identity without linked profile:
-        // honor server-controlled app_metadata.role === 'admin', otherwise lowest privilege client.
-        const effectiveRole: 'admin' | 'client' =
-          sb.payload.appRole === 'admin' ? 'admin' : 'client';
+        // Valid verified Supabase identity without linked elevated profile -> lowest privilege client only
         req.authCtx = {
           userId: sb.payload.uid,
           email: sb.payload.email || '',
           name: sb.payload.name || 'Utilisateur',
-          role: effectiveRole,
+          role: 'client',
           authProvider: 'supabase',
           authSource: source,
           emailVerified: true,

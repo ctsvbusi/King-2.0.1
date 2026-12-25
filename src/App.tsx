@@ -175,28 +175,20 @@ export default function App() {
   }, []);
 
   // Automatically redirect to /admin on a fresh sign-in into a server-verified admin account
-  // or when a stale restored client role is upgraded to admin by the server, without trapping
+  // (covers Google OAuth / Supabase callback as well as password login) without trapping
   // an already signed-in admin who navigates back to the client view.
   const prevAuthUserIdRef = useRef<string | null>(null);
-  const prevAuthRoleRef = useRef<string | null>(null);
   const authInitializedRef = useRef(false);
   useEffect(() => {
     const nextId = currentUser?.id ?? null;
-    const nextRole = currentUser?.role ?? null;
     if (!authInitializedRef.current) {
       authInitializedRef.current = true;
       prevAuthUserIdRef.current = nextId;
-      prevAuthRoleRef.current = nextRole;
       return;
     }
     const prevId = prevAuthUserIdRef.current;
-    const prevRole = prevAuthRoleRef.current;
     prevAuthUserIdRef.current = nextId;
-    prevAuthRoleRef.current = nextRole;
-    const becameAdmin =
-      (!prevId && nextId && nextRole === 'admin') ||
-      (prevId === nextId && nextId !== null && prevRole !== 'admin' && nextRole === 'admin');
-    if (becameAdmin && space !== 'admin') {
+    if (!prevId && nextId && currentUser?.role === 'admin' && space !== 'admin') {
       setSpace('admin');
       setCurrentPath('/admin');
       if (typeof window !== 'undefined' && normalizePath(window.location.pathname) !== '/admin') {
@@ -387,10 +379,6 @@ export default function App() {
                 setAuthMessage(undefined);
                 if (user.role === 'admin') {
                   setSpace('admin');
-                  setCurrentPath('/admin');
-                  if (typeof window !== 'undefined' && normalizePath(window.location.pathname) !== '/admin') {
-                    window.history.pushState({}, '', '/admin');
-                  }
                   setAdminTab('projects');
                   showToast(`Bienvenue, ${user.name} (Espace administrateur).`);
                 } else {
