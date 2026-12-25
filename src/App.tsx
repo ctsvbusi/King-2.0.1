@@ -98,7 +98,13 @@ export default function App() {
   const [demoProject, setDemoProject] = useState<ProjectItem | null>(null);
 
   const [wizardDraft, setWizardDraft] = useState<
-    { type?: ProjectType; projectName?: string; description?: string } | undefined
+    | {
+        type?: ProjectType;
+        projectName?: string;
+        description?: string;
+        referenceProject?: ProjectItem;
+      }
+    | undefined
   >(undefined);
   const [wizardKey, setWizardKey] = useState(0);
 
@@ -202,10 +208,13 @@ export default function App() {
   };
 
   const handleRequestSimilar = (project: ProjectItem) => {
+    setDetailState({ project: null, tab: 'description' });
+    setDemoProject(null);
     setWizardDraft({
       type: project.type,
       projectName: `${project.title} — Version personnalisée`,
-      description: `Je souhaite un projet inspiré de « ${project.title} » adapté à mon activité.`,
+      description: `Je souhaite un projet similaire à « ${project.title} » adapté à mon activité.`,
+      referenceProject: project,
     });
     setWizardKey((k) => k + 1);
     setSpace('client');
@@ -336,6 +345,7 @@ export default function App() {
               onClose={() => setAuthModalOpen(false)}
               contextMessage={authMessage}
               onLogin={store.login}
+              onRegister={store.register}
               onGoogleLogin={store.googleLogin}
               onDemoLogin={store.demoLogin}
               onAdminClaim={store.claimAdmin}
@@ -886,7 +896,6 @@ export default function App() {
           onToggleLike={handleToggleLike}
           onOpenDemo={handleOpenClientDemo}
           onRequestSimilar={handleRequestSimilar}
-          onOpenProfile={() => navigateClientTab('profil')}
         />
       </ModuleErrorBoundary>
 
@@ -928,6 +937,7 @@ export default function App() {
             contextMessage={authMessage}
             initialMode={authInitialMode}
             onLogin={store.login}
+            onRegister={store.register}
             onGoogleLogin={store.googleLogin}
             onDemoLogin={store.demoLogin}
             onAdminClaim={store.claimAdmin}

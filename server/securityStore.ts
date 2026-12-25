@@ -69,6 +69,9 @@ export interface ServerAccountRecord {
   /** Legacy historical correlation only — never used for active authentication */
   firebaseUid?: string;
   name: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
   handle: string;
   email: string;
   role: 'client' | 'admin';

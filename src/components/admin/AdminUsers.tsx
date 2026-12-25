@@ -631,7 +631,7 @@ export function AdminUsers({
                         ? showPassword
                           ? selectedUser.password
                           : '•'.repeat(Math.min(Math.max(selectedUser.password.length, 8), 12))
-                        : 'Non renseigné'}
+                        : 'Protégé (chiffré)'}
                     </span>
                     {selectedUser.password && (
                       <>

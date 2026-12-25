@@ -36,12 +36,14 @@ import {
   serverSupabaseLogin,
   serverLogin,
   serverLogout,
+  serverRegister,
   serverRevokeAllMySessions,
   syncSharedProjectMetadata,
   unpublishBuildOnServer,
 } from '../utils/buildApi';
 import {
   getSupabaseCurrentSession,
+  getSupabaseRememberMode,
   isSupabaseRecoveryPending,
   resendSupabaseVerificationEmail,
   setSupabaseRememberMode,
@@ -49,6 +51,7 @@ import {
   signInWithSupabaseGoogle,
   signOutSupabaseClient,
   subscribeSupabaseAuthChanges,
+  updateSupabaseCredentials,
   updateSupabasePassword,
 } from '../utils/supabaseClient';
 
@@ -156,6 +159,10 @@ export interface CreateRequestInput {
   attachments: AttachmentMeta[];
   timeline: string;
   budget: string;
+  referenceProjectId?: string;
+  referenceProjectTitle?: string;
+  referenceProjectType?: ProjectType;
+  referenceProjectCategory?: string;
 }
 
 export interface ActionResult<T = void> {
@@ -249,9 +256,9 @@ export function usePlatformStore() {
             handle: srvUser.handle || existing?.handle || '@membre',
             email: srvUser.email,
             password: '',
-            phone: existing?.phone,
-            bio: existing?.bio || 'Membre de la plateforme',
-            location: existing?.location || 'Abidjan, Côte d’Ivoire',
+            phone: srvUser.phone || existing?.phone,
+            bio: existing?.bio || '',
+            location: existing?.location || '',
             website: existing?.website,
             avatarInitials: existing?.avatarInitials || initials,
             avatarColor: existing?.avatarColor || (srvUser.role === 'admin' ? '#15803D' : '#166534'),
@@ -360,6 +367,7 @@ export function usePlatformStore() {
         name: string;
         handle?: string;
         email: string;
+        phone?: string;
         role: UserRole;
         status: string;
         emailVerified: boolean;
@@ -371,7 +379,7 @@ export function usePlatformStore() {
         (u) => u.id === srvUser.id || u.email.trim().toLowerCase() === srvUser.email.toLowerCase(),
       );
       const now = new Date().toISOString();
-      const currentDevice = detectCurrentDevice(existing?.location || 'Abidjan, Côte d’Ivoire', now);
+      const currentDevice = detectCurrentDevice(existing?.location || undefined, now);
       const parts = srvUser.name.trim().split(/\s+/);
       const initials =
         ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? parts[0]?.[1] ?? '')).toUpperCase() || 'KY';
@@ -382,9 +390,9 @@ export function usePlatformStore() {
         handle: srvUser.handle || existing?.handle || '@membre',
         email: srvUser.email,
         password: '', // Never persist passwords in browser state/localStorage
-        phone: existing?.phone,
-        bio: existing?.bio || 'Membre de la plateforme',
-        location: existing?.location || 'Abidjan, Côte d’Ivoire',
+        phone: srvUser.phone || existing?.phone,
+        bio: existing?.bio || '',
+        location: existing?.location || '',
         website: existing?.website,
         avatarInitials: existing?.avatarInitials || initials,
         avatarColor: existing?.avatarColor || (srvUser.role === 'admin' ? '#15803D' : '#166534'),
@@ -428,7 +436,7 @@ export function usePlatformStore() {
     const exchangeSession = async (accessToken: string | undefined) => {
       if (!accessToken || cancelled || isSupabaseRecoveryPending() || exchangingTokenRef.current === accessToken) return;
       exchangingTokenRef.current = accessToken;
-      const res = await serverSupabaseLogin(accessToken);
+      const res = await serverSupabaseLogin(accessToken, getSupabaseRememberMode());
       if (cancelled) return;
       if (res.ok) {
         applyServerAuthenticatedUser(res.data.user, { avatarUrl: res.data.picture });
@@ -497,6 +505,49 @@ export function usePlatformStore() {
       }
 
       return { ok: true, data: applyServerAuthenticatedUser(serverRes.data.user) };
+    },
+    [applyServerAuthenticatedUser],
+  );
+
+  const register = useCallback(
+    async (input: {
+      name: string;
+      firstName?: string;
+      lastName?: string;
+      phone?: string;
+      email: string;
+      password: string;
+      rememberMe?: boolean;
+      website_url_hp?: string;
+      challengeToken?: string | null;
+      turnstileToken?: string | null;
+    }): Promise<ActionResult<UserAccount> & { captchaRequired?: boolean }> => {
+      const normalized = input.email.trim().toLowerCase();
+      setSupabaseRememberMode(input.rememberMe === true);
+
+      const serverRes = await serverRegister({
+        ...input,
+        email: normalized,
+      });
+      if (!serverRes.ok) {
+        return {
+          ok: false,
+          code: serverRes.code,
+          captchaRequired: serverRes.captchaRequired,
+          error: serverRes.error,
+        };
+      }
+
+      const activeUser = applyServerAuthenticatedUser(serverRes.data.user);
+
+      // Best-effort silent hydration of the browser Supabase Auth client for future password updates
+      void signInWithSupabaseEmail(normalized, input.password).then((sbRes) => {
+        if (sbRes.ok) {
+          exchangingTokenRef.current = sbRes.accessToken;
+        }
+      });
+
+      return { ok: true, data: activeUser };
     },
     [applyServerAuthenticatedUser],
   );
@@ -754,10 +805,22 @@ export function usePlatformStore() {
         attachments: input.attachments,
         timeline: input.timeline,
         budget: input.budget,
+        ...(input.referenceProjectId ? { referenceProjectId: input.referenceProjectId } : {}),
+        ...(input.referenceProjectTitle?.trim()
+          ? { referenceProjectTitle: input.referenceProjectTitle.trim() }
+          : {}),
+        ...(input.referenceProjectType ? { referenceProjectType: input.referenceProjectType } : {}),
+        ...(input.referenceProjectCategory?.trim()
+          ? { referenceProjectCategory: input.referenceProjectCategory.trim() }
+          : {}),
         status: 'new',
         createdAt: now,
         updatedAt: now,
       };
+
+      const refSuffix = request.referenceProjectTitle
+        ? ` (modèle de référence : « ${request.referenceProjectTitle} »)`
+        : '';
 
       const allowReqNotif = db.settings.notificationPrefs?.newRequest ?? true;
       setDb((prev) => ({
@@ -766,7 +829,11 @@ export function usePlatformStore() {
           {
             ...request,
             decisionHistory: [
-              createHistoryEntry('Création', 'Demande soumise par le client.', currentUser.name),
+              createHistoryEntry(
+                'Création',
+                `Demande soumise par le client${refSuffix}.`,
+                currentUser.name,
+              ),
             ],
           },
           ...prev.requests,
@@ -777,8 +844,10 @@ export function usePlatformStore() {
                 id: generateId('notif'),
                 recipientId: 'admin',
                 type: 'new_request',
-                title: 'Nouvelle demande de projet',
-                message: `${currentUser.name} a soumis « ${request.projectName} » (${request.code}).`,
+                title: request.referenceProjectTitle
+                  ? 'Demande de projet similaire'
+                  : 'Nouvelle demande de projet',
+                message: `${currentUser.name} a soumis « ${request.projectName} » (${request.code})${refSuffix}.`,
                 targetSection: 'requests',
                 targetId: request.id,
                 read: false,
@@ -791,8 +860,10 @@ export function usePlatformStore() {
           {
             id: generateId('act'),
             type: 'request',
-            title: 'Nouvelle demande reçue',
-            detail: `${currentUser.name} · ${request.projectName} (${request.type === 'application' ? 'Application' : 'Site web'})`,
+            title: request.referenceProjectTitle
+              ? 'Demande similaire reçue'
+              : 'Nouvelle demande reçue',
+            detail: `${currentUser.name} · ${request.projectName} (${request.type === 'application' ? 'Application' : 'Site web'})${refSuffix}`,
             createdAt: now,
           },
           ...prev.activities,
@@ -802,7 +873,7 @@ export function usePlatformStore() {
             'request_create',
             currentUser.name,
             currentUser.role,
-            `Nouvelle demande « ${request.projectName} » (${request.code})`,
+            `Nouvelle demande « ${request.projectName} » (${request.code})${refSuffix}`,
             request.projectName,
           ),
           ...(prev.auditLogs ?? []),
@@ -1828,34 +1899,110 @@ export function usePlatformStore() {
   );
 
   const changeAdminPassword = useCallback(
-    async (currentPassword: string, newPassword: string): Promise<ActionResult> => {
+    async (
+      currentPassword: string,
+      newPassword: string,
+      newEmail?: string,
+    ): Promise<ActionResult<{ message?: string; pendingEmail?: string }>> => {
       const check = assertAdmin();
-      if (!check.ok) return check;
+      if (!check.ok) return { ok: false, error: check.error, code: check.code };
       if (!currentUser) return { ok: false, error: 'Session invalide.' };
-      if (newPassword.trim().length < 8) {
+      const cleanNewEmail = newEmail?.trim().toLowerCase() ?? '';
+      const cleanNewPassword = newPassword.trim();
+      const wantsEmail = Boolean(cleanNewEmail && cleanNewEmail !== currentUser.email.trim().toLowerCase());
+      const wantsPassword = Boolean(cleanNewPassword);
+
+      if (!wantsEmail && !wantsPassword) {
+        return {
+          ok: false,
+          error: 'Veuillez saisir un nouvel e-mail ou un nouveau mot de passe.',
+        };
+      }
+      if (wantsEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+        return { ok: false, error: 'Adresse e-mail invalide.' };
+      }
+      if (wantsPassword && cleanNewPassword.length < 8) {
         return { ok: false, error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' };
       }
-      const res = await serverChangePassword(currentPassword, newPassword.trim());
+
+      let updatedEmail = currentUser.email;
+      let feedbackMessage: string | undefined;
+      let pendingEmail: string | undefined;
+
+      const res = await serverChangePassword(
+        currentPassword,
+        cleanNewPassword,
+        wantsEmail ? cleanNewEmail : undefined,
+      );
       if (!res.ok) {
-        return { ok: false, error: res.error || 'Modification impossible.' };
+        if (res.code === 'SUPABASE_MANAGED') {
+          const upd = await updateSupabaseCredentials({
+            currentEmail: currentUser.email,
+            currentPassword,
+            newEmail: wantsEmail ? cleanNewEmail : undefined,
+            newPassword: wantsPassword ? cleanNewPassword : undefined,
+          });
+          if (!upd.ok) {
+            return { ok: false, code: upd.code, error: upd.error };
+          }
+          if (upd.emailChangedImmediately && upd.email) {
+            updatedEmail = upd.email;
+          }
+          if (upd.pendingEmail) {
+            pendingEmail = upd.pendingEmail;
+            feedbackMessage = upd.passwordChanged
+              ? `Mot de passe mis à jour. Un lien de confirmation a été envoyé pour valider la nouvelle adresse ${upd.pendingEmail}.`
+              : `Un lien de confirmation a été envoyé pour valider la nouvelle adresse ${upd.pendingEmail}.`;
+          }
+          if (upd.accessToken) {
+            const exchange = await serverSupabaseLogin(upd.accessToken, getSupabaseRememberMode());
+            if (exchange.ok && exchange.data.user.email) {
+              updatedEmail = exchange.data.user.email;
+            }
+          }
+        } else {
+          return { ok: false, error: res.error || 'Modification impossible.' };
+        }
+      } else {
+        updatedEmail = res.user?.email || (wantsEmail ? cleanNewEmail : currentUser.email);
       }
+
+      const description =
+        wantsEmail && wantsPassword
+          ? pendingEmail
+            ? 'Modification du mot de passe administrateur et demande de changement d’e-mail'
+            : 'Modification de l’e-mail et du mot de passe administrateur'
+          : wantsEmail
+            ? pendingEmail
+              ? 'Demande de changement d’adresse e-mail administrateur (en attente de confirmation)'
+              : 'Modification de l’adresse e-mail administrateur'
+            : 'Modification du mot de passe administrateur';
+
       setDb((prev) => ({
         ...prev,
         users: prev.users.map((u) =>
-          u.id === currentUser.id ? { ...u, password: '' } : u,
+          u.id === currentUser.id
+            ? { ...u, email: updatedEmail, password: '' }
+            : u,
         ),
         auditLogs: [
           createAuditEntry(
             'password_change',
             currentUser.name,
             'admin',
-            'Modification du mot de passe administrateur (vérifiée côté serveur)',
+            description,
             currentUser.name,
           ),
           ...(prev.auditLogs ?? []),
         ].slice(0, 250),
       }));
-      return { ok: true };
+      return {
+        ok: true,
+        data: {
+          message: feedbackMessage,
+          pendingEmail,
+        },
+      };
     },
     [assertAdmin, currentUser],
   );
@@ -1952,6 +2099,7 @@ export function usePlatformStore() {
     db,
     currentUser,
     login,
+    register,
     googleLogin,
     demoLogin,
     claimAdmin,

@@ -442,7 +442,7 @@ export function InteractiveDemoModal({
     activePreview.mode === 'hosted'
       ? fullHostedUrl || activePreview.src
       : activePreview.mode === 'builtin'
-        ? project.demoUrl || 'demo.kingyvan.com'
+        ? project.demoUrl || project.title
         : project.importedFile?.name || validDemoUrl || project.title;
 
   // Exact proportional scaling so every model matches its real resolution & aspect ratio

@@ -811,6 +811,9 @@ export function getAbsolutePreviewUrl(previewUrl?: string | null): string | null
 export interface ServerPublicUser {
   id: string;
   name: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
   handle: string;
   email: string;
   role: 'client' | 'admin';
@@ -1145,6 +1148,48 @@ export async function serverLogin(
   }
 }
 
+export async function serverRegister(input: {
+  name: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
+  email: string;
+  password: string;
+  rememberMe?: boolean;
+  website_url_hp?: string;
+  challengeToken?: string | null;
+  turnstileToken?: string | null;
+}): Promise<
+  | { ok: true; data: ServerAuthResponse }
+  | { ok: false; code?: string; captchaRequired?: boolean; error: string }
+> {
+  try {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+      credentials: 'same-origin',
+      body: JSON.stringify(input),
+    });
+    const data = (await res.json().catch(() => ({}))) as ServerAuthResponse & {
+      code?: string;
+      captchaRequired?: boolean;
+      error?: string;
+    };
+    if (!res.ok || !data.user) {
+      return {
+        ok: false,
+        code: data.code,
+        captchaRequired: Boolean(data.captchaRequired),
+        error: data.error || 'Impossible de créer ce compte pour le moment.',
+      };
+    }
+    if (data.token) setApiAuthToken(data.token);
+    return { ok: true, data };
+  } catch {
+    return { ok: false, error: 'Serveur d’authentification inaccessible.' };
+  }
+}
+
 export type OtpPurpose = 'signup' | 'recovery';
 
 export interface ServerOtpStatus {
@@ -1450,30 +1495,37 @@ export async function serverLogout(): Promise<void> {
 export async function serverChangePassword(
   currentPassword: string,
   newPassword: string,
-): Promise<{ ok: boolean; code?: string; error?: string }> {
+  newEmail?: string,
+): Promise<{ ok: boolean; code?: string; error?: string; user?: ServerPublicUser }> {
   try {
+    const cleanEmail = newEmail?.trim().toLowerCase();
     const res = await fetch('/api/auth/change-password', {
       method: 'POST',
       headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
       credentials: 'same-origin',
-      body: JSON.stringify({ currentPassword, newPassword }),
+      body: JSON.stringify({
+        currentPassword,
+        newPassword,
+        ...(cleanEmail ? { newEmail: cleanEmail } : {}),
+      }),
     });
     const data = (await res.json().catch(() => ({}))) as {
       token?: string;
       code?: string;
       error?: string;
+      user?: ServerPublicUser;
     };
     if (!res.ok) {
       return {
         ok: false,
         code: data.code,
-        error: data.error || 'Impossible de modifier le mot de passe.',
+        error: data.error || 'Impossible de modifier vos identifiants.',
       };
     }
     if (data.token) {
       setApiAuthToken(data.token);
     }
-    return { ok: true };
+    return { ok: true, user: data.user };
   } catch {
     return { ok: false, error: 'Serveur inaccessible.' };
   }

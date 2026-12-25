@@ -3,7 +3,6 @@ import {
   AlertCircle,
   ArrowLeft,
   Briefcase,
-  CalendarClock,
   Camera,
   Check,
   CheckCircle2,
@@ -16,7 +15,6 @@ import {
   Lock,
   LogOut,
   Mail,
-  MapPin,
   Paperclip,
   Phone,
   Play,
@@ -86,7 +84,6 @@ export function ProfileView({
   onValidateProject,
   onGoNewProject,
   onLogout,
-  onRevokeAllSessions,
   onNotifyToast,
   pwa,
 }: ProfileViewProps) {
@@ -523,13 +520,6 @@ export function ProfileView({
                 {currentUser.phone || 'Non renseigné'}
               </span>
             </div>
-            <div className="flex items-center justify-between gap-3 py-3.5">
-              <span className="inline-flex items-center gap-2.5 text-[#8E9892] shrink-0">
-                <MapPin className="w-4 h-4 text-[#20D65A]" />
-                Localisation
-              </span>
-              <span className="text-white truncate">{currentUser.location}</span>
-            </div>
             {currentUser.website && (
               <div className="flex items-center justify-between gap-3 py-3.5">
                 <span className="inline-flex items-center gap-2.5 text-[#8E9892] shrink-0">
@@ -539,15 +529,6 @@ export function ProfileView({
                 <span className="text-[#20D65A] truncate">{currentUser.website}</span>
               </div>
             )}
-            <div className="flex items-center justify-between gap-3 py-3.5">
-              <span className="inline-flex items-center gap-2.5 text-[#8E9892] shrink-0">
-                <CalendarClock className="w-4 h-4 text-[#20D65A]" />
-                Membre depuis
-              </span>
-              <span className="text-white tabular-nums text-right">
-                {formatFullDate(currentUser.createdAt)}
-              </span>
-            </div>
           </div>
         </section>
 
@@ -568,7 +549,7 @@ export function ProfileView({
                     ? showPassword
                       ? currentUser.password
                       : '•'.repeat(Math.min(Math.max(currentUser.password.length, 8), 12))
-                    : 'Non renseigné'}
+                    : 'Protégé (chiffré)'}
                 </span>
                 {currentUser.password && (
                   <>
@@ -676,32 +657,6 @@ export function ProfileView({
             Connexion et accès
           </h2>
           <div className="rounded-2xl bg-[#121614] border border-[#222925] divide-y divide-[#1E2521] overflow-hidden">
-            {pwa && <PWAInstallProfileItem pwa={pwa} onNotify={onNotifyToast} />}
-            {onRevokeAllSessions && (
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await onRevokeAllSessions();
-                  if (!res.ok) {
-                    onNotifyToast(res.error || 'Impossible de révoquer les sessions.');
-                    return;
-                  }
-                  const count = res.data?.revokedCount ?? 0;
-                  onNotifyToast(
-                    count > 0
-                      ? `${count} session(s) révoquée(s) sur tous vos appareils.`
-                      : 'Toutes vos sessions ont été révoquées.',
-                  );
-                }}
-                className="w-full flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 text-left text-sm text-[#FCD34D] hover:bg-[#231F12] transition-colors"
-              >
-                <span className="inline-flex items-center gap-2.5 font-medium">
-                  <Lock className="w-4 h-4" />
-                  Déconnecter tous mes appareils
-                </span>
-                <ChevronRight className="w-4 h-4 text-[#FCD34D]/70" />
-              </button>
-            )}
             <button
               type="button"
               onClick={onLogout}
@@ -1059,6 +1014,17 @@ export function ProfileView({
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-4 text-sm">
+              {selectedRequest.referenceProjectTitle && (
+                <div className="rounded-xl bg-[#0F2417] border border-[#20D65A]/40 px-4 py-3 space-y-0.5">
+                  <span className="block text-[10px] font-semibold uppercase tracking-wider text-[#20D65A]">
+                    Modèle de référence
+                  </span>
+                  <span className="block text-xs font-semibold text-white">
+                    {selectedRequest.referenceProjectTitle}
+                  </span>
+                </div>
+              )}
+
               <div className="space-y-1">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F]">
                   Description

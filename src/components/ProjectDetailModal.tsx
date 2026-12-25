@@ -16,7 +16,6 @@ import {
   Play,
   RotateCw,
   Smartphone,
-  User,
   X,
 } from 'lucide-react';
 import type { ProjectItem, UserAccount } from '../types';
@@ -42,7 +41,6 @@ interface ProjectDetailModalProps {
   onToggleLike: (projectId: string) => void;
   onOpenDemo: (project: ProjectItem) => void;
   onRequestSimilar: (project: ProjectItem) => void;
-  onOpenProfile?: () => void;
 }
 
 function canUserAccessDemo(project: ProjectItem, user?: UserAccount | null): { allowed: boolean; reason?: string } {
@@ -76,7 +74,6 @@ export function ProjectDetailModal({
   onToggleLike,
   onOpenDemo,
   onRequestSimilar,
-  onOpenProfile,
 }: ProjectDetailModalProps) {
   const [tab, setTab] = useState<ProjectDetailTab>(initialTab);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'mobile'>('desktop');
@@ -151,21 +148,6 @@ export function ProjectDetailModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {onOpenProfile && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenProfile();
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border bg-[#141816] border-[#28322C] text-white hover:border-[#20D65A] hover:text-[#20D65A] text-xs font-semibold transition-colors shrink-0"
-                aria-label="Profil"
-                title="Profil"
-              >
-                <User className="w-4 h-4" />
-                <span className="hidden sm:inline">Profil</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => onToggleLike(project.id)}

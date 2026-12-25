@@ -64,6 +64,10 @@ function readRememberMode(): boolean {
   }
 }
 
+export function getSupabaseRememberMode(): boolean {
+  return readRememberMode();
+}
+
 export function setSupabaseRememberMode(remember: boolean): void {
   if (typeof window === 'undefined') return;
   try {
@@ -284,6 +288,14 @@ export async function signUpWithSupabaseEmail(input: {
     if (error) {
       const mapped = mapSupabaseAuthError(error);
       return { ok: false, code: mapped.code, error: mapped.error };
+    }
+    // Supabase returns an empty identities array instead of an error for existing emails
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return {
+        ok: false,
+        code: 'EMAIL_EXISTS',
+        error: 'Un compte existe déjà avec cette adresse e-mail. Veuillez vous connecter.',
+      };
     }
     const verified = Boolean(data.user?.email_confirmed_at);
     if (!verified && data.session) {
@@ -511,6 +523,92 @@ export async function updateSupabasePassword(
     }
     const { data: sessData } = await client.auth.getSession();
     return { ok: true, accessToken: sessData.session?.access_token };
+  } catch (err) {
+    const mapped = mapSupabaseAuthError(err);
+    return { ok: false, error: mapped.error };
+  }
+}
+
+/**
+ * Re-verifies current password and updates email and/or password via Supabase Auth.
+ * Detects whether Supabase applied the email immediately or sent a confirmation link (`new_email`).
+ */
+export async function updateSupabaseCredentials(input: {
+  currentEmail: string;
+  currentPassword: string;
+  newEmail?: string;
+  newPassword?: string;
+}): Promise<
+  | {
+      ok: true;
+      accessToken?: string;
+      email?: string;
+      pendingEmail?: string;
+      emailChangedImmediately: boolean;
+      passwordChanged: boolean;
+    }
+  | { ok: false; code?: string; error: string }
+> {
+  const client = getSupabaseBrowserClient();
+  if (!client) {
+    return { ok: false, error: 'Supabase Auth n’est pas configuré.' };
+  }
+  const cleanCurrentEmail = input.currentEmail.trim().toLowerCase();
+  const cleanNewEmail = input.newEmail?.trim().toLowerCase() ?? '';
+  const cleanNewPassword = input.newPassword ?? '';
+  const wantsEmail = Boolean(cleanNewEmail && cleanNewEmail !== cleanCurrentEmail);
+  const wantsPassword = Boolean(cleanNewPassword);
+
+  if (!wantsEmail && !wantsPassword) {
+    return { ok: false, error: 'Veuillez renseigner un nouvel e-mail ou un nouveau mot de passe.' };
+  }
+  if (wantsPassword && cleanNewPassword.length < 8) {
+    return { ok: false, error: 'Le mot de passe doit contenir au moins 8 caractères.' };
+  }
+
+  try {
+    const reauth = await client.auth.signInWithPassword({
+      email: cleanCurrentEmail,
+      password: input.currentPassword,
+    });
+    if (reauth.error || !reauth.data.user) {
+      return { ok: false, code: 'INVALID_CREDENTIALS', error: 'Mot de passe actuel incorrect.' };
+    }
+
+    const attrs: { email?: string; password?: string } = {};
+    if (wantsEmail) attrs.email = cleanNewEmail;
+    if (wantsPassword) attrs.password = cleanNewPassword;
+
+    const { data, error } = await client.auth.updateUser(attrs);
+    if (error || !data.user) {
+      const msg = `${error?.code || ''} ${error?.message || ''}`.toLowerCase();
+      if (msg.includes('already') || msg.includes('exists') || msg.includes('registered')) {
+        return {
+          ok: false,
+          code: 'EMAIL_EXISTS',
+          error: 'Cette adresse e-mail est déjà utilisée par un autre compte.',
+        };
+      }
+      const mapped = mapSupabaseAuthError(error);
+      return { ok: false, error: mapped.error };
+    }
+
+    const updatedEmail = data.user.email?.trim().toLowerCase();
+    const pendingRaw = (data.user as { new_email?: string | null }).new_email;
+    const pendingEmail = typeof pendingRaw === 'string' && pendingRaw.trim()
+      ? pendingRaw.trim().toLowerCase()
+      : undefined;
+    const emailChangedImmediately = Boolean(wantsEmail && updatedEmail === cleanNewEmail);
+
+    const { data: sessData } = await client.auth.getSession();
+    return {
+      ok: true,
+      accessToken: sessData.session?.access_token,
+      email: updatedEmail,
+      pendingEmail: wantsEmail && !emailChangedImmediately ? (pendingEmail || cleanNewEmail) : undefined,
+      emailChangedImmediately,
+      passwordChanged: wantsPassword,
+    };
   } catch (err) {
     const mapped = mapSupabaseAuthError(err);
     return { ok: false, error: mapped.error };

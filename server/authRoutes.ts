@@ -47,11 +47,14 @@ import {
   sleep,
 } from './securityMiddleware.ts';
 import {
+  createSupabaseConfirmedUser,
   getSupabaseAuthClientStatus,
   isSupabaseAuthVerifierConfigured,
   revokeSupabaseSessionsGlobal,
+  updateSupabaseAdminCredentials,
   verifySupabaseAccessToken,
   verifySupabaseEmailOtp,
+  verifySupabaseUserPassword,
 } from './supabaseAuthVerifier.ts';
 import {
   getSupabaseStatus,
@@ -88,7 +91,13 @@ function getDemoDevPassword(role: 'admin' | 'client'): string {
 export function ensureBootstrapAccounts(): void {
   const now = new Date().toISOString();
   const envAdminPassword = getEnvAdminPassword();
-  const existingAdmin = findAccountByEmail('admin@kingyvan.demo');
+  const existingAdmin =
+    findAccountById('user_admin_demo') ||
+    findAccountByEmail('admin@kingyvan.demo') ||
+    (() => {
+      const pub = listPublicAccounts().find((a) => a.role === 'admin');
+      return pub ? findAccountById(pub.id) : null;
+    })();
 
   if (envAdminPassword) {
     // Configured ADMIN_PASSWORD env var always overrides admin credential hash
@@ -96,7 +105,7 @@ export function ensureBootstrapAccounts(): void {
       id: existingAdmin?.id || 'user_admin_demo',
       name: existingAdmin?.name || 'King Yvan',
       handle: existingAdmin?.handle || '@kingyvan',
-      email: 'admin@kingyvan.demo',
+      email: existingAdmin?.email || 'admin@kingyvan.demo',
       role: 'admin',
       status: 'active',
       passwordHash: hashPassword(envAdminPassword),
@@ -107,7 +116,7 @@ export function ensureBootstrapAccounts(): void {
       lastActiveAt: existingAdmin?.lastActiveAt || now,
     });
     markAdminClaimed();
-  } else if (!existingAdmin && isDemoAuthAllowed()) {
+  } else if (!existingAdmin && !isAdminClaimed() && isDemoAuthAllowed()) {
     // Preview-only non-production demo admin (ephemeral CSPRNG hash, accessed via gated /api/auth/demo-login)
     upsertAccount({
       id: 'user_admin_demo',
@@ -269,7 +278,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     const email = requestedRole === 'admin' ? 'admin@kingyvan.demo' : 'client@kingyvan.demo';
     ensureBootstrapAccounts();
     const account = findAccountByEmail(email);
-    if (!account || account.status !== 'active' || isEntityBlocked('user', account.id)) {
+    if (
+      !account ||
+      account.isDemoAccount !== true ||
+      account.status !== 'active' ||
+      isEntityBlocked('user', account.id)
+    ) {
       res.status(403).json({ error: 'Compte de démonstration indisponible.' });
       return;
     }
@@ -375,6 +389,9 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         account = {
           ...existingByEmail,
           supabaseUid: sb.uid,
+          firstName: existingByEmail.firstName || sb.firstName,
+          lastName: existingByEmail.lastName || sb.lastName,
+          phone: existingByEmail.phone || sb.phone,
           emailVerified: true,
           updatedAt: now,
           lastActiveAt: now,
@@ -394,6 +411,9 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
           supabaseUid: sb.uid,
           name: displayName,
+          firstName: sb.firstName,
+          lastName: sb.lastName,
+          phone: sb.phone,
           handle: `@${rawHandle || 'client'}`,
           email: cleanEmail,
           role: 'client',
@@ -407,8 +427,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         upsertAccount(account);
       }
     } else {
+      const emailConflict =
+        cleanEmail && cleanEmail !== account.email.trim().toLowerCase()
+          ? findAccountByEmail(cleanEmail)
+          : null;
+      const nextEmail =
+        cleanEmail && (!emailConflict || emailConflict.id === account.id)
+          ? cleanEmail
+          : account.email;
       account = {
         ...account,
+        email: nextEmail,
+        firstName: account.firstName || sb.firstName,
+        lastName: account.lastName || sb.lastName,
+        phone: account.phone || sb.phone,
         emailVerified: true,
         lastActiveAt: now,
         updatedAt: now,
@@ -724,7 +756,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
   });
 
-  // Server-verified registration with honeypot + challenge + anti-enumeration + role pinned to client
+  // Server-verified direct registration (no OTP step, strict duplicate email rejection, role pinned to client)
   app.post('/api/auth/register', requireSafeOriginHeader, registerLimiter, async (req: Request, res: Response) => {
     const ip = getClientIp(req);
     const body = (req.body || {}) as Record<string, unknown>;
@@ -743,9 +775,38 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const ipRisk = getIpRiskScore(ip);
+    if (isTurnstileConfigured() && (ipRisk >= 25 || Boolean(body.turnstileToken))) {
+      const captcha = await verifyTurnstileToken(body.turnstileToken, ip);
+      if (!captcha.ok) {
+        addRiskSignal(ip, 15, 'captcha_failed');
+        recordSecurityEvent({
+          eventType: 'captcha_failed',
+          userEmail: typeof body.email === 'string' ? body.email.trim().toLowerCase() : undefined,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: Math.min(100, ipRisk + 15),
+          decision: 'challenged',
+          reason: 'Vérification anti-robot échouée (inscription).',
+        });
+        res.status(captcha.code === 'CAPTCHA_UNAVAILABLE' ? 503 : 400).json({
+          code: captcha.code || 'CAPTCHA_REQUIRED',
+          captchaRequired: true,
+          error: captcha.error,
+        });
+        return;
+      }
+    }
+
+    const firstName = typeof body.firstName === 'string' ? body.firstName.trim().slice(0, 50) : '';
+    const lastName = typeof body.lastName === 'string' ? body.lastName.trim().slice(0, 50) : '';
+    const rawName = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : '';
+    const name = rawName || `${firstName} ${lastName}`.trim().slice(0, 80);
+    const rawPhone = typeof body.phone === 'string' ? body.phone.replace(/[\s().-]/g, '').slice(0, 24) : '';
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const isRemembered = body.rememberMe === true;
 
     if (!name || !EMAIL_RE.test(email) || password.length < 8 || password.length > 200) {
       res.status(400).json({
@@ -753,7 +814,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       });
       return;
     }
+    if (rawPhone && !/^\+?[0-9]{8,15}$/.test(rawPhone)) {
+      res.status(400).json({
+        error: 'Veuillez saisir un numéro de téléphone valide (8 à 15 chiffres).',
+      });
+      return;
+    }
 
+    // Strict server-side duplicate email check (never overwrite or recreate an existing account)
     if (findAccountByEmail(email)) {
       recordSecurityEvent({
         eventType: 'auth_register_failed',
@@ -763,13 +831,58 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         method: req.method,
         riskScore: 15,
         decision: 'denied',
-        reason: 'Tentative d’inscription avec un e-mail déjà existant.',
+        reason: 'Tentative d’inscription refusée : adresse e-mail déjà enregistrée.',
       });
-      await sleep(250);
+      await sleep(200);
       res.status(409).json({
-        error: 'Impossible de créer ce compte avec cette adresse e-mail. Essayez de vous connecter.',
+        code: 'EMAIL_EXISTS',
+        error: 'Un compte existe déjà avec cette adresse e-mail. Veuillez vous connecter.',
       });
       return;
+    }
+
+    let supabaseUid: string | undefined;
+    let passwordHash = '';
+
+    // Create confirmed account in Supabase Auth when service_role is configured
+    const sbAuthStatus = getSupabaseAuthClientStatus();
+    if (sbAuthStatus.hasUrl && sbAuthStatus.hasServiceRoleKey) {
+      const created = await createSupabaseConfirmedUser({
+        email,
+        password,
+        name,
+        firstName: firstName || undefined,
+        lastName: lastName || undefined,
+        phone: rawPhone || undefined,
+      });
+      if (!created.ok) {
+        if (created.code === 'EMAIL_EXISTS') {
+          recordSecurityEvent({
+            eventType: 'auth_register_failed',
+            userEmail: email,
+            ip,
+            endpoint: req.path,
+            method: req.method,
+            riskScore: 15,
+            decision: 'denied',
+            reason: 'Tentative d’inscription refusée : adresse e-mail déjà présente dans Supabase Auth.',
+          });
+          res.status(409).json({
+            code: 'EMAIL_EXISTS',
+            error: created.error,
+          });
+          return;
+        }
+        const status = created.code === 'WEAK_PASSWORD' || created.code === 'INVALID_EMAIL' ? 400 : 503;
+        res.status(status).json({
+          code: created.code,
+          error: created.error,
+        });
+        return;
+      }
+      supabaseUid = created.uid;
+    } else {
+      passwordHash = hashPassword(password);
     }
 
     const now = new Date().toISOString();
@@ -781,15 +894,23 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       .replace(/^\.+|\.+$/g, '');
 
     // CRITICAL: Role is strictly hardcoded to 'client' on the server (never read from request body!)
+    const accountId = supabaseUid
+      ? `user_sb_${crypto.createHash('sha256').update(supabaseUid).digest('hex').slice(0, 12)}`
+      : `user_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
     const account: ServerAccountRecord = {
-      id: `user_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`,
+      id: accountId,
+      supabaseUid,
       name,
+      firstName: firstName || undefined,
+      lastName: lastName || undefined,
+      phone: rawPhone || undefined,
       handle: `@${rawHandle || 'client'}`,
       email,
       role: 'client',
       status: 'active',
-      passwordHash: hashPassword(password),
-      emailVerified: false,
+      passwordHash,
+      emailVerified: true,
       createdAt: now,
       updatedAt: now,
       lastActiveAt: now,
@@ -801,12 +922,23 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       display_name: account.name,
       role: 'client',
       status: 'active',
-      email_verified: false,
-      auth_provider: 'local',
+      email_verified: true,
+      auth_provider: supabaseUid ? 'supabase' : 'local',
     });
 
-    // SECURITY: Do NOT issue any session token or HttpOnly cookie before email verification!
-    recordSecurityEvent({
+    const ttlHours = isRemembered ? 24 * 30 : 12;
+    const { rawToken, session } = createServerSession({
+      userId: account.id,
+      role: 'client',
+      authProvider: supabaseUid ? 'supabase' : 'local',
+      ip,
+      userAgent: String(req.headers['user-agent'] || ''),
+      ttlHours,
+    });
+    syncSessionBestEffort(session);
+    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
+
+    const ev = recordSecurityEvent({
       eventType: 'auth_register_success',
       userId: account.id,
       userEmail: account.email,
@@ -815,15 +947,27 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       method: req.method,
       riskScore: 5,
       decision: 'allowed',
-      reason: 'Compte créé en attente de vérification e-mail (aucune session émise).',
+      reason: supabaseUid
+        ? 'Inscription directe confirmée (Supabase Auth) et session ouverte.'
+        : 'Inscription directe confirmée et session ouverte.',
+    });
+    void logSecurityEventToSupabase({
+      event_type: ev.eventType,
+      ip_masked: ev.ipMasked,
+      endpoint: ev.endpoint,
+      risk_score: ev.riskScore,
+      risk_level: ev.riskLevel,
+      decision: ev.decision,
+      reason: ev.reason,
     });
 
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       ok: true,
-      requiresEmailVerification: true,
-      message:
-        'Compte créé. Vérifiez votre adresse e-mail via le lien de confirmation avant de vous connecter.',
+      token: rawToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt,
+      isNewAccount: true,
       user: sanitizePublicAccount(account),
     });
   });
@@ -1343,69 +1487,158 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     res.json({ ok: true, revokedCount: count });
   });
 
-  // Change own password (re-verifies current password + revokes other sessions)
-  app.post('/api/auth/change-password', requireSafeOriginHeader, requireAuth, loginLimiter, (req: Request, res: Response) => {
+  // Change own email and/or password (re-verifies current password + blocks duplicate emails + revokes other sessions)
+  app.post('/api/auth/change-password', requireSafeOriginHeader, requireAuth, loginLimiter, async (req: Request, res: Response) => {
     const ctx = req.authCtx!;
-    const { currentPassword, newPassword } = (req.body || {}) as {
+    const { currentPassword, newPassword, newEmail } = (req.body || {}) as {
       currentPassword?: unknown;
       newPassword?: unknown;
+      newEmail?: unknown;
     };
-    if (ctx.authProvider !== 'local' || !ctx.account) {
+    const account = ctx.account || findAccountById(ctx.userId);
+    if (!account) {
+      res.status(404).json({ error: 'Compte introuvable.' });
+      return;
+    }
+
+    const cur = typeof currentPassword === 'string' ? currentPassword : '';
+    const nextPw = typeof newPassword === 'string' ? newPassword.trim() : '';
+    const cleanNewEmail = typeof newEmail === 'string' ? newEmail.trim().toLowerCase() : '';
+    const wantsEmailChange = Boolean(cleanNewEmail && cleanNewEmail !== account.email.trim().toLowerCase());
+    const wantsPasswordChange = Boolean(nextPw);
+
+    if (!wantsEmailChange && !wantsPasswordChange) {
       res.status(400).json({
-        code: 'SUPABASE_MANAGED',
-        error: 'Modifiez votre mot de passe via la session Supabase Auth sécurisée.',
+        error: 'Veuillez renseigner un nouvel e-mail ou un nouveau mot de passe.',
       });
       return;
     }
-    const cur = typeof currentPassword === 'string' ? currentPassword : '';
-    const nextPw = typeof newPassword === 'string' ? newPassword : '';
-    if (!verifyPassword(cur, ctx.account.passwordHash)) {
+    if (wantsEmailChange && !EMAIL_RE.test(cleanNewEmail)) {
+      res.status(400).json({ error: 'Veuillez saisir une nouvelle adresse e-mail valide.' });
+      return;
+    }
+    if (wantsPasswordChange && (nextPw.length < 8 || nextPw.length > 200)) {
+      res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
+      return;
+    }
+
+    // Re-verify current password strictly on server
+    let currentValid = false;
+    if (ctx.authProvider === 'local') {
+      currentValid = verifyPassword(cur, account.passwordHash);
+    } else if (ctx.authProvider === 'supabase') {
+      currentValid = await verifySupabaseUserPassword(account.email, cur);
+    }
+    if (!currentValid) {
       recordSecurityEvent({
         eventType: 'auth_login_failed',
         userId: ctx.userId,
-        userEmail: ctx.email,
+        userEmail: account.email,
         ip: getClientIp(req),
         endpoint: req.path,
         method: req.method,
         riskScore: 30,
         decision: 'denied',
-        reason: 'Changement de mot de passe refusé : mot de passe actuel incorrect.',
+        reason: 'Mise à jour des identifiants refusée : mot de passe actuel incorrect.',
       });
       res.status(403).json({ error: 'Mot de passe actuel incorrect.' });
       return;
     }
-    if (nextPw.length < 8 || nextPw.length > 200) {
-      res.status(400).json({ error: 'Le nouveau mot de passe doit contenir au moins 8 caractères.' });
-      return;
+
+    // Reject duplicate email
+    if (wantsEmailChange) {
+      const conflict = findAccountByEmail(cleanNewEmail);
+      if (conflict && conflict.id !== account.id) {
+        res.status(409).json({
+          code: 'EMAIL_EXISTS',
+          error: 'Cette adresse e-mail est déjà utilisée par un autre compte.',
+        });
+        return;
+      }
     }
-    ctx.account.passwordHash = hashPassword(nextPw);
-    ctx.account.updatedAt = new Date().toISOString();
-    upsertAccount(ctx.account);
+
+    // Keep Supabase Auth in sync when account has a supabaseUid
+    if (account.supabaseUid) {
+      const sbPatch: { email?: string; password?: string } = {};
+      if (wantsEmailChange) sbPatch.email = cleanNewEmail;
+      if (wantsPasswordChange) sbPatch.password = nextPw;
+      const sbRes = await updateSupabaseAdminCredentials(account.supabaseUid, sbPatch);
+      if (!sbRes.ok) {
+        if (sbRes.code === 'NOT_CONFIGURED') {
+          res.status(400).json({
+            code: 'SUPABASE_MANAGED',
+            error: 'Modifiez vos identifiants via la session Supabase Auth sécurisée.',
+          });
+          return;
+        }
+        res.status(sbRes.code === 'EMAIL_EXISTS' ? 409 : 503).json({
+          code: sbRes.code,
+          error: sbRes.error,
+        });
+        return;
+      }
+    }
+
+    if (wantsEmailChange) {
+      account.email = cleanNewEmail;
+      account.emailVerified = true;
+    }
+    if (wantsPasswordChange && ctx.authProvider === 'local') {
+      account.passwordHash = hashPassword(nextPw);
+    }
+    account.updatedAt = new Date().toISOString();
+    upsertAccount(account);
+
+    if (account.supabaseUid || wantsEmailChange) {
+      void upsertProfileInSupabase({
+        supabase_uid: account.supabaseUid || null,
+        email: account.email,
+        display_name: account.name,
+        role: account.role,
+        status: account.status,
+        email_verified: account.emailVerified,
+        auth_provider: account.supabaseUid ? 'supabase' : 'local',
+      });
+    }
+
     if (ctx.userId === 'user_admin_demo') {
       markAdminClaimed();
     }
-    const revoked = revokeAllSessionsForUser(ctx.userId, 'Changement de mot de passe');
+    const revoked = revokeAllSessionsForUser(ctx.userId, 'Mise à jour des identifiants');
     const { rawToken, session } = createServerSession({
-      userId: ctx.account.id,
-      role: ctx.account.role,
-      authProvider: 'local',
+      userId: account.id,
+      role: account.role,
+      authProvider: ctx.authProvider,
       ip: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
     });
+    const changedLabel =
+      wantsEmailChange && wantsPasswordChange
+        ? 'E-mail et mot de passe mis à jour'
+        : wantsEmailChange
+          ? 'Adresse e-mail mise à jour'
+          : 'Mot de passe mis à jour';
     recordSecurityEvent({
       eventType: 'auth_password_change',
       userId: ctx.userId,
-      userEmail: ctx.email,
+      userEmail: account.email,
       ip: getClientIp(req),
       endpoint: req.path,
       method: req.method,
       riskScore: 10,
       decision: 'allowed',
-      reason: `Mot de passe mis à jour (${revoked} session(s) précédente(s) révoquée(s)).`,
+      reason: `${changedLabel} (${revoked} session(s) précédente(s) révoquée(s)).`,
     });
     syncSessionBestEffort(session);
     setSessionCookie(req, res, rawToken, session.expiresAt);
-    res.json({ ok: true, token: rawToken, sessionId: session.id, expiresAt: session.expiresAt });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      token: rawToken,
+      sessionId: session.id,
+      expiresAt: session.expiresAt,
+      user: sanitizePublicAccount(account),
+    });
   });
 
   // ---------- ADMIN-ONLY SECURITY CENTER ENDPOINTS ----------

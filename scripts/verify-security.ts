@@ -158,13 +158,16 @@ async function main() {
     let clientAId = '';
     let adminToken = '';
 
-    // T01: Register + Role tampering ignored + NO session/cookie issued before email verification
-    await runCase('T01', 'Inscription sans session avant vérification e-mail et blocage rôle admin', async () => {
+    // T01: Direct register + Role tampering ignored + profile fields saved + HttpOnly session issued immediately
+    await runCase('T01', 'Inscription directe avec session immédiate, infos enregistrées et blocage rôle admin', async () => {
       const res = await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: 'Client Test A',
+          firstName: 'Jean',
+          lastName: 'ClientA',
+          name: 'Jean ClientA',
+          phone: '+2250700000001',
           email: 'clienta@djassa.test',
           password: 'StrongPassword123!',
           role: 'admin',
@@ -172,51 +175,52 @@ async function main() {
       });
       assert.equal(res.status, 201, `Attendu 201, reçu ${res.status}`);
       const setCookieRaw = res.headers.get('set-cookie') || '';
-      assert.equal(setCookieRaw.includes(SESSION_COOKIE_NAME), false, 'Aucun cookie de session ne doit être émis avant vérification');
+      assert.ok(setCookieRaw.includes(SESSION_COOKIE_NAME), 'Un cookie de session doit être émis immédiatement');
+      assert.ok(setCookieRaw.includes('HttpOnly'), 'Le cookie de session doit être HttpOnly');
+      const cookiePair = extractCookiePair(res, SESSION_COOKIE_NAME);
+      assert.ok(cookiePair, `Cookie ${SESSION_COOKIE_NAME} manquant`);
       const data = (await res.json()) as {
         ok: boolean;
-        requiresEmailVerification?: boolean;
         token?: string;
-        user: { id: string; role: string; emailVerified: boolean };
+        user: { id: string; role: string; emailVerified: boolean; firstName?: string; lastName?: string; phone?: string };
       };
-      assert.equal(data.requiresEmailVerification, true);
-      assert.equal(data.token, undefined, 'Aucun jeton ne doit être émis avant vérification e-mail');
+      assert.ok(data.token && data.token.length > 10, 'Jeton serveur manquant');
       assert.equal(data.user.role, 'client', 'Le rôle doit rester forcé à client');
-      assert.equal(data.user.emailVerified, false);
+      assert.equal(data.user.emailVerified, true);
+      assert.equal(data.user.firstName, 'Jean');
+      assert.equal(data.user.lastName, 'ClientA');
+      assert.equal(data.user.phone, '+2250700000001');
       clientAId = data.user.id;
-      return 'role: "admin" ignoré ; aucune session ni cookie émis avant vérification';
+      clientAToken = data.token!;
+      clientACookie = cookiePair;
+      return 'role: "admin" ignoré ; infos enregistrées ; session HttpOnly émise immédiatement';
     });
 
-    // T01b: Login blocked BEFORE email verification (HTTP 403 EMAIL_NOT_VERIFIED)
-    await runCase('T01b', 'Connexion bloquée tant que l’e-mail n’est pas vérifié', async () => {
-      const res = await fetch(`${baseUrl}/api/auth/login`, {
+    // T01b: Duplicate email strictly blocked (HTTP 409 EMAIL_EXISTS)
+    await runCase('T01b', 'Double inscription bloquée pour la même adresse e-mail', async () => {
+      const res = await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: 'clienta@djassa.test',
-          password: 'StrongPassword123!',
+          firstName: 'Autre',
+          lastName: 'Utilisateur',
+          name: 'Autre Utilisateur',
+          phone: '+2250700000099',
+          email: 'CLIENTA@djassa.test',
+          password: 'AnotherPassword123!',
         }),
       });
-      assert.equal(res.status, 403, `Attendu 403 EMAIL_NOT_VERIFIED, reçu ${res.status}`);
+      assert.equal(res.status, 409, `Attendu 409 EMAIL_EXISTS, reçu ${res.status}`);
       const setCookieRaw = res.headers.get('set-cookie') || '';
       assert.equal(setCookieRaw.includes(SESSION_COOKIE_NAME), false);
       const data = (await res.json()) as { code?: string; token?: string };
-      assert.equal(data.code, 'EMAIL_NOT_VERIFIED');
+      assert.equal(data.code, 'EMAIL_EXISTS');
       assert.equal(data.token, undefined);
-      return 'Accès refusé (403 EMAIL_NOT_VERIFIED) sans session ni cookie';
+      return 'Doublon refusé (409 EMAIL_EXISTS) sans session ni écrasement du compte';
     });
 
-    // T01c: Once verified, login issues HttpOnly cookie and bearer token
-    await runCase('T01c', 'Connexion autorisée après vérification e-mail (HttpOnly cookie)', async () => {
-      const storeJson = JSON.parse(fs.readFileSync(securityStorePath, 'utf8')) as {
-        accounts: Array<{ id: string; emailVerified: boolean }>;
-      };
-      const target = storeJson.accounts.find((a) => a.id === clientAId);
-      assert.ok(target, 'Compte clienta introuvable dans le store de test');
-      target.emailVerified = true;
-      fs.writeFileSync(securityStorePath, JSON.stringify(storeJson), { mode: 0o600 });
-      resetSecurityStoreCacheForTests();
-
+    // T01c: Subsequent login with the registered account succeeds and returns HttpOnly cookie
+    await runCase('T01c', 'Reconnexion autorisée pour le compte créé (HttpOnly cookie)', async () => {
       const res = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -225,15 +229,16 @@ async function main() {
           password: 'StrongPassword123!',
         }),
       });
-      assert.equal(res.status, 200, `Attendu 200 après vérification, reçu ${res.status}`);
+      assert.equal(res.status, 200, `Attendu 200 lors de la reconnexion, reçu ${res.status}`);
       const setCookieRaw = res.headers.get('set-cookie') || '';
       assert.ok(setCookieRaw.includes('HttpOnly'), 'Le cookie de session doit être HttpOnly');
       const cookiePair = extractCookiePair(res, SESSION_COOKIE_NAME);
       assert.ok(cookiePair, `Cookie ${SESSION_COOKIE_NAME} manquant`);
-      const data = (await res.json()) as { token: string; user: { id: string; role: string } };
+      const data = (await res.json()) as { token: string; user: { id: string; role: string; phone?: string } };
+      assert.equal(data.user.phone, '+2250700000001');
       clientAToken = data.token;
       clientACookie = cookiePair;
-      return 'Cookie HttpOnly + jeton serveur émis uniquement après vérification';
+      return 'Reconnexion OK avec cookie HttpOnly et profil conservé';
     });
 
     // T02: Session restoration after page refresh (HttpOnly cookie -> GET /api/auth/me) + token rotation

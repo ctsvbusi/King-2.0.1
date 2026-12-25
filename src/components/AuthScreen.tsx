@@ -37,7 +37,6 @@ import {
   setSupabaseRememberMode,
   setSupabaseSessionTokens,
   signOutSupabaseClient,
-  signUpWithSupabaseEmail,
   subscribeSupabaseAuthChanges,
   updateSupabasePassword,
 } from '../utils/supabaseClient';
@@ -99,6 +98,18 @@ interface AuthScreenProps {
     password: string,
     rememberMe?: boolean,
   ) => Promise<ActionResult<UserAccount>>;
+  onRegister?: (input: {
+    name: string;
+    firstName?: string;
+    lastName?: string;
+    phone?: string;
+    email: string;
+    password: string;
+    rememberMe?: boolean;
+    website_url_hp?: string;
+    challengeToken?: string | null;
+    turnstileToken?: string | null;
+  }) => Promise<ActionResult<UserAccount> & { captchaRequired?: boolean }>;
   onGoogleLogin?: () => Promise<ActionResult<UserAccount>>;
   onDemoLogin?: (role: 'client' | 'admin') => Promise<ActionResult<UserAccount>>;
   onAdminClaim?: (input: { name: string; email: string; password: string }) => Promise<ActionResult<UserAccount>>;
@@ -251,6 +262,7 @@ function AuthBackdropRibbons() {
 
 export function AuthScreen({
   onLogin,
+  onRegister,
   onDemoLogin,
   onAdminClaim,
   onResendVerification,
@@ -631,9 +643,18 @@ export function AuthScreen({
           setError('Les deux mots de passe ne correspondent pas.');
           return;
         }
-        const guard = await serverOtpRequestGuard({
+        if (!onRegister) {
+          setError('La création de compte est temporairement indisponible.');
+          return;
+        }
+        const res = await onRegister({
+          name: cleanName,
+          firstName: cleanFirstName,
+          lastName: cleanLastName,
+          phone: compactPhone,
           email: cleanEmail,
-          purpose: 'signup',
+          password,
+          rememberMe,
           website_url_hp: formGuard.honeypotValue,
           challengeToken: formGuard.challengeToken,
           turnstileToken,
@@ -641,44 +662,26 @@ export function AuthScreen({
         void formGuard.refreshChallenge();
         setTurnstileToken(null);
         setTurnstileResetKey((k) => k + 1);
-        if (!guard.ok) {
-          if (guard.captchaRequired) setCaptchaRequired(true);
-          if (guard.retryAfterSeconds) setResendCooldown(guard.retryAfterSeconds);
-          setError(guard.error || 'Demande d’inscription impossible pour le moment.');
+        if (!res.ok || !res.data) {
+          if (res.captchaRequired) setCaptchaRequired(true);
+          setError(res.error || 'Impossible de créer ce compte pour le moment.');
           return;
         }
-        const sbSignUp = await signUpWithSupabaseEmail({
-          name: cleanName,
-          firstName: cleanFirstName,
-          lastName: cleanLastName,
-          phone: compactPhone,
-          email: cleanEmail,
-          password,
-        });
-        if (!sbSignUp.ok) {
-          setError(sbSignUp.error);
-          return;
+        try {
+          if (rememberMe && cleanEmail) {
+            window.localStorage.setItem(REMEMBER_EMAIL_KEY, cleanEmail);
+          } else {
+            window.localStorage.removeItem(REMEMBER_EMAIL_KEY);
+          }
+        } catch {
+          // ignore storage errors
         }
         setPassword('');
         setConfirmPassword('');
         setLastName('');
         setFirstName('');
         setPhone('');
-        if (sbSignUp.requiresEmailVerification) {
-          setVerifyInfo(
-            'Compte créé ! Nous avons envoyé un code de vérification à 6 chiffres à votre adresse e-mail.',
-          );
-          setOtpPurpose('signup');
-          setOtpCode('');
-          setOtpRemainingAttempts(authStatus?.otpPolicy?.maxVerifyAttempts ?? 5);
-          setResendCooldown(guard.cooldownSeconds);
-          setOtpExpiresIn(guard.expiresInSeconds);
-          setOtpRemainingSends(guard.remainingSends);
-          setMode('verify_otp');
-          return;
-        }
-        setForgotMessage('Votre compte a été créé. Vous pouvez maintenant vous connecter.');
-        setMode('login');
+        onSuccess(res.data);
         return;
       }
 
@@ -789,7 +792,7 @@ export function AuthScreen({
     (mode === 'login'
       ? 'Connectez-vous pour accéder à votre profil.'
       : mode === 'register'
-        ? 'Rejoignez la plateforme en quelques secondes avec vérification e-mail sécurisée.'
+        ? 'Créez votre compte en quelques secondes pour accéder immédiatement à votre espace.'
         : mode === 'verify_otp'
           ? 'Nous avons envoyé un code à votre adresse e-mail.'
           : mode === 'reset_password'
@@ -867,15 +870,15 @@ export function AuthScreen({
               <div className="flex items-center gap-4 pt-2">
                 <span className="ky-auth-bar-glow h-[3px] w-10 rounded-full" aria-hidden="true" />
                 <div className="flex items-center gap-3 text-sm font-medium text-[#EBF2EE] tracking-wide">
-                  <span>Achetez</span>
+                  <span>Découvrez</span>
                   <span aria-hidden="true" className="text-[#24F56A]">
                     ·
                   </span>
-                  <span>Vendez</span>
+                  <span>Testez</span>
                   <span aria-hidden="true" className="text-[#24F56A]">
                     ·
                   </span>
-                  <span>Échangez</span>
+                  <span>Créez</span>
                 </div>
                 <span className="ky-auth-bar-glow h-[3px] w-10 rounded-full" aria-hidden="true" />
               </div>
@@ -1148,42 +1151,6 @@ export function AuthScreen({
                     onExpire={() => setTurnstileToken(null)}
                     onError={() => setTurnstileToken(null)}
                   />
-                )}
-
-                {/* Remember Me & Forgot Password Row (login mode) */}
-                {mode === 'login' && (
-                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
-                    <label
-                      htmlFor="auth-remember-me"
-                      className="inline-flex items-center gap-2.5 min-h-[40px] cursor-pointer select-none group"
-                    >
-                      <span className="relative flex items-center justify-center w-[18px] h-[18px] shrink-0">
-                        <input
-                          id="auth-remember-me"
-                          type="checkbox"
-                          checked={rememberMe}
-                          onChange={(e) => setRememberMe(e.target.checked)}
-                          className="peer sr-only"
-                        />
-                        <span className="w-[18px] h-[18px] rounded-[6px] border border-white/25 bg-[#161D19]/90 peer-checked:bg-[#20D65A] peer-checked:border-[#20D65A] peer-focus-visible:ring-2 peer-focus-visible:ring-[#24F56A]/60 transition-colors" />
-                        <Check
-                          className="absolute w-3.5 h-3.5 text-[#041108] stroke-[3] opacity-0 peer-checked:opacity-100 pointer-events-none transition-opacity"
-                          aria-hidden="true"
-                        />
-                      </span>
-                      <span className="text-xs sm:text-[13px] text-[#C8D3CC] group-hover:text-white transition-colors whitespace-nowrap">
-                        Se souvenir de moi
-                      </span>
-                    </label>
-
-                    <button
-                      type="button"
-                      onClick={() => switchMode('forgot')}
-                      className="min-h-[40px] inline-flex items-center text-xs sm:text-[13px] font-semibold text-[#22F766] hover:text-[#5BFF92] transition-colors whitespace-nowrap cursor-pointer"
-                    >
-                      Mot de passe oublié ?
-                    </button>
-                  </div>
                 )}
 
                 {/* Confirm Password Input + Live Strength Indicator (register & recovery modes) */}

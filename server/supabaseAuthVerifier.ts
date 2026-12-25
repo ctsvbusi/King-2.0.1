@@ -20,6 +20,9 @@ export interface VerifiedSupabasePayload {
   email?: string;
   emailVerified: boolean;
   name?: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
   picture?: string;
   signInProvider?: string;
   issuedAt?: number;
@@ -161,6 +164,20 @@ export async function verifySupabaseAccessToken(
         : typeof meta.name === 'string' && meta.name.trim()
           ? meta.name.trim()
           : undefined;
+    const firstNameCandidate =
+      typeof meta.first_name === 'string' && meta.first_name.trim()
+        ? meta.first_name.trim().slice(0, 50)
+        : undefined;
+    const lastNameCandidate =
+      typeof meta.last_name === 'string' && meta.last_name.trim()
+        ? meta.last_name.trim().slice(0, 50)
+        : undefined;
+    const phoneCandidate =
+      typeof meta.phone === 'string' && meta.phone.trim()
+        ? meta.phone.trim().slice(0, 24)
+        : typeof user.phone === 'string' && user.phone.trim()
+          ? user.phone.trim().slice(0, 24)
+          : undefined;
     const pictureCandidate =
       typeof meta.avatar_url === 'string' && meta.avatar_url.startsWith('https://')
         ? meta.avatar_url
@@ -177,6 +194,9 @@ export async function verifySupabaseAccessToken(
         email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : undefined,
         emailVerified: Boolean(user.email_confirmed_at),
         name: nameCandidate,
+        firstName: firstNameCandidate,
+        lastName: lastNameCandidate,
+        phone: phoneCandidate,
         picture: pictureCandidate,
         signInProvider: provider,
         lastSignInAt: lastSignInEpoch,
@@ -199,6 +219,181 @@ export async function revokeSupabaseSessionsGlobal(accessToken: string): Promise
     return !error;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Creates a confirmed Supabase Auth user via the server-only Admin API so registration
+ * signs the user in immediately without email OTP verification.
+ * Strictly refuses duplicate emails without modifying any existing account.
+ */
+export async function createSupabaseConfirmedUser(input: {
+  email: string;
+  password: string;
+  name: string;
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
+}): Promise<
+  | { ok: true; uid: string; email: string }
+  | { ok: false; code: 'EMAIL_EXISTS' | 'WEAK_PASSWORD' | 'INVALID_EMAIL' | 'NOT_CONFIGURED' | 'SUPABASE_ERROR'; error: string }
+> {
+  const admin = getAdminClient();
+  if (!admin) {
+    return {
+      ok: false,
+      code: 'NOT_CONFIGURED',
+      error: 'Administration Supabase non configurée sur le serveur.',
+    };
+  }
+  const cleanEmail = input.email.trim().toLowerCase();
+  const metadata: Record<string, string> = {
+    full_name: input.name.trim().slice(0, 80),
+  };
+  if (input.firstName?.trim()) metadata.first_name = input.firstName.trim().slice(0, 50);
+  if (input.lastName?.trim()) metadata.last_name = input.lastName.trim().slice(0, 50);
+  if (input.phone?.trim()) metadata.phone = input.phone.trim().slice(0, 24);
+
+  try {
+    const { data, error } = await admin.auth.admin.createUser({
+      email: cleanEmail,
+      password: input.password,
+      email_confirm: true,
+      user_metadata: metadata,
+    });
+    if (error || !data?.user?.id) {
+      const msg = `${error?.code || ''} ${error?.message || ''}`.toLowerCase();
+      if (
+        error?.status === 422 ||
+        msg.includes('already been registered') ||
+        msg.includes('already registered') ||
+        msg.includes('already exists') ||
+        msg.includes('email_exists') ||
+        msg.includes('duplicate')
+      ) {
+        return {
+          ok: false,
+          code: 'EMAIL_EXISTS',
+          error: 'Un compte existe déjà avec cette adresse e-mail. Veuillez vous connecter.',
+        };
+      }
+      if (msg.includes('password')) {
+        return {
+          ok: false,
+          code: 'WEAK_PASSWORD',
+          error: 'Le mot de passe ne respecte pas les exigences de sécurité (8 caractères minimum).',
+        };
+      }
+      if (msg.includes('email')) {
+        return {
+          ok: false,
+          code: 'INVALID_EMAIL',
+          error: 'Adresse e-mail invalide.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'SUPABASE_ERROR',
+        error: 'Impossible de créer le compte pour le moment. Veuillez réessayer.',
+      };
+    }
+    return {
+      ok: true,
+      uid: data.user.id,
+      email: (data.user.email || cleanEmail).trim().toLowerCase(),
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'SUPABASE_ERROR',
+      error: 'Service d’inscription temporairement indisponible. Veuillez réessayer.',
+    };
+  }
+}
+
+/**
+ * Re-verifies a Supabase user's current password strictly server-side using a non-persisting client.
+ */
+export async function verifySupabaseUserPassword(
+  email: string,
+  password: string,
+): Promise<boolean> {
+  const url = getConfiguredSupabaseUrl();
+  const apiKey = getVerifyApiKey();
+  if (!url || !apiKey || !email || !password) return false;
+  try {
+    const tempClient = createClient(url, apiKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
+    });
+    const { data, error } = await tempClient.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password,
+    });
+    return Boolean(!error && data?.user?.id);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Updates a Supabase user's confirmed email and/or password via the server-only Admin API.
+ */
+export async function updateSupabaseAdminCredentials(
+  uid: string,
+  patch: { email?: string; password?: string },
+): Promise<
+  | { ok: true; email?: string }
+  | { ok: false; code: 'EMAIL_EXISTS' | 'NOT_CONFIGURED' | 'SUPABASE_ERROR'; error: string }
+> {
+  const admin = getAdminClient();
+  if (!admin) {
+    return {
+      ok: false,
+      code: 'NOT_CONFIGURED',
+      error: 'Administration Supabase non configurée sur le serveur.',
+    };
+  }
+  const attrs: { email?: string; email_confirm?: boolean; password?: string } = {};
+  if (patch.email) {
+    attrs.email = patch.email.trim().toLowerCase();
+    attrs.email_confirm = true;
+  }
+  if (patch.password) {
+    attrs.password = patch.password;
+  }
+  try {
+    const { data, error } = await admin.auth.admin.updateUserById(uid, attrs);
+    if (error || !data?.user) {
+      const msg = `${error?.code || ''} ${error?.message || ''}`.toLowerCase();
+      if (
+        error?.status === 422 ||
+        msg.includes('already') ||
+        msg.includes('exists') ||
+        msg.includes('duplicate')
+      ) {
+        return {
+          ok: false,
+          code: 'EMAIL_EXISTS',
+          error: 'Cette adresse e-mail est déjà utilisée par un autre compte.',
+        };
+      }
+      return {
+        ok: false,
+        code: 'SUPABASE_ERROR',
+        error: 'Impossible de mettre à jour les identifiants dans Supabase Auth.',
+      };
+    }
+    return { ok: true, email: data.user.email?.trim().toLowerCase() };
+  } catch {
+    return {
+      ok: false,
+      code: 'SUPABASE_ERROR',
+      error: 'Service d’authentification temporairement indisponible.',
+    };
   }
 }
 

@@ -12,11 +12,13 @@ import {
   Paperclip,
   ShoppingBag,
   Smartphone,
+  Sparkles,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import type { ActionResult, CreateRequestInput } from '../../hooks/usePlatformStore';
-import type { AttachmentMeta, ProjectRequest, ProjectType, UserAccount } from '../../types';
+import type { AttachmentMeta, ProjectItem, ProjectRequest, ProjectType, UserAccount } from '../../types';
 import {
   BUDGET_OPTIONS,
   formatBytes,
@@ -24,11 +26,17 @@ import {
   TIMELINE_OPTIONS,
 } from '../../utils/formatters';
 import { verifyFormSubmissionGuard } from '../../utils/buildApi';
+import { ProjectCardPoster } from '../ProjectCardPoster';
 import { SecurityHoneypot, useFormSecurityChallenge } from '../SecurityHoneypot';
 
 interface NewProjectWizardProps {
   currentUser: UserAccount | null;
-  initialDraft?: { type?: ProjectType; projectName?: string; description?: string };
+  initialDraft?: {
+    type?: ProjectType;
+    projectName?: string;
+    description?: string;
+    referenceProject?: ProjectItem;
+  };
   responseSlaText: string;
   onRequireAuth: (message: string, mode?: 'login' | 'register') => void;
   onSubmitRequest: (input: CreateRequestInput) => ActionResult<ProjectRequest>;
@@ -97,6 +105,9 @@ export function NewProjectWizard({
   );
   const [projectName, setProjectName] = useState(initialDraft?.projectName ?? '');
   const [description, setDescription] = useState(initialDraft?.description ?? '');
+  const [referenceProject, setReferenceProject] = useState<ProjectItem | null>(
+    initialDraft?.referenceProject ?? null,
+  );
   const [attachments, setAttachments] = useState<AttachmentMeta[]>([]);
   const [timeline, setTimeline] = useState<string>('2 à 4 semaines');
   const [budget, setBudget] = useState<string>('500 000 à 1 000 000 FCFA');
@@ -172,6 +183,14 @@ export function NewProjectWizard({
         attachments,
         timeline,
         budget,
+        ...(referenceProject
+          ? {
+              referenceProjectId: referenceProject.id,
+              referenceProjectTitle: referenceProject.title,
+              referenceProjectType: referenceProject.type,
+              referenceProjectCategory: referenceProject.category,
+            }
+          : {}),
       });
       if (!res.ok || !res.data) {
         setError(res.error || 'Impossible d’enregistrer votre demande.');
@@ -210,6 +229,14 @@ export function NewProjectWizard({
             <span className="text-[#9BA59F]">Projet</span>
             <span className="font-semibold text-white">{submittedRequest.projectName}</span>
           </div>
+          {submittedRequest.referenceProjectTitle && (
+            <div className="flex justify-between gap-3">
+              <span className="text-[#9BA59F] shrink-0">Modèle de référence</span>
+              <span className="text-[#20D65A] font-medium text-right truncate">
+                {submittedRequest.referenceProjectTitle}
+              </span>
+            </div>
+          )}
           <div className="flex justify-between">
             <span className="text-[#9BA59F]">Type</span>
             <span className="text-white">
@@ -283,6 +310,38 @@ export function NewProjectWizard({
           ))}
         </div>
       </div>
+
+      {/* Reference Model Card (sent to admin with the request) */}
+      {referenceProject && (
+        <div className="flex items-center gap-3.5 rounded-2xl bg-[#0F2417] border border-[#20D65A]/40 p-3 sm:p-3.5">
+          <div className="w-16 h-12 rounded-xl overflow-hidden border border-[#20D65A]/30 shrink-0">
+            <ProjectCardPoster project={referenceProject} />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="inline-flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#20D65A]">
+              <Sparkles className="w-3 h-3 shrink-0" />
+              Modèle de référence joint
+            </p>
+            <p className="font-display font-semibold text-sm text-white truncate">
+              {referenceProject.title}
+            </p>
+            <p className="text-[11px] text-[#9BD4AE] truncate">
+              {referenceProject.category ||
+                (referenceProject.type === 'application' ? 'Application' : 'Site web')}{' '}
+              · Transmis à l’administrateur
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setReferenceProject(null)}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#9BD4AE] hover:text-white hover:bg-white/10 transition-colors shrink-0"
+            aria-label="Retirer le modèle de référence"
+            title="Retirer le modèle de référence"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Step Content */}
       {step === 1 && (
@@ -553,14 +612,17 @@ export function NewProjectWizard({
         )}
         <button
           type="button"
+          disabled={submitting}
           onClick={step < 4 ? handleNext : handleSubmit}
-          className="flex-1 inline-flex items-center justify-center gap-2 py-3.5 px-5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-sm font-bold transition-colors"
+          className="flex-1 inline-flex items-center justify-center gap-2 py-3.5 px-5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] disabled:opacity-60 text-[#080A09] text-sm font-bold transition-colors"
         >
           {!currentUser
             ? 'Créer un compte pour continuer'
             : step < 4
               ? 'Continuer'
-              : 'Envoyer ma demande'}
+              : submitting
+                ? 'Envoi en cours…'
+                : 'Envoyer ma demande'}
           <ArrowRight className="w-4 h-4" />
         </button>
       </div>

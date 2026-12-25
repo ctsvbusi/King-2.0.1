@@ -3,8 +3,12 @@ import {
   Activity,
   AlertTriangle,
   Bell,
+  CheckCircle2,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
+  Loader2,
   LogOut,
   MonitorSmartphone,
   Palette,
@@ -46,7 +50,8 @@ interface AdminSettingsProps {
   onChangePassword: (
     currentPassword: string,
     newPassword: string,
-  ) => Promise<ActionResult> | ActionResult;
+    newEmail?: string,
+  ) => Promise<ActionResult<{ message?: string; pendingEmail?: string }>> | ActionResult<{ message?: string; pendingEmail?: string }>;
   onLogout: () => void;
   onResetDemo: () => void;
   onToast: (msg: string) => void;
@@ -81,10 +86,16 @@ export function AdminSettings({
   const [responseSlaText, setResponseSlaText] = useState(settings.responseSlaText);
 
   // Security
+  const [newAdminEmail, setNewAdminEmail] = useState('');
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [confirmPwd, setConfirmPwd] = useState('');
+  const [showCurrentPwd, setShowCurrentPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [showConfirmPwd, setShowConfirmPwd] = useState(false);
+  const [pwdSubmitting, setPwdSubmitting] = useState(false);
   const [pwdError, setPwdError] = useState<string | null>(null);
+  const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Notifications
@@ -132,20 +143,58 @@ export function AdminSettings({
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (newPwd !== confirmPwd) {
+    if (pwdSubmitting) return;
+    setPwdError(null);
+    setPwdSuccess(null);
+
+    const cleanNewEmail = newAdminEmail.trim().toLowerCase();
+    const wantsEmail = Boolean(cleanNewEmail && cleanNewEmail !== adminUser.email.trim().toLowerCase());
+    const wantsPassword = Boolean(newPwd.trim());
+
+    if (!wantsEmail && !wantsPassword) {
+      setPwdError('Veuillez renseigner un nouvel e-mail ou un nouveau mot de passe.');
+      return;
+    }
+    if (wantsEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanNewEmail)) {
+      setPwdError('Veuillez saisir une nouvelle adresse e-mail valide.');
+      return;
+    }
+    if (wantsPassword && newPwd.trim().length < 8) {
+      setPwdError('Le nouveau mot de passe doit contenir au moins 8 caractères.');
+      return;
+    }
+    if (wantsPassword && newPwd !== confirmPwd) {
       setPwdError('La confirmation ne correspond pas au nouveau mot de passe.');
       return;
     }
-    const res = await onChangePassword(currentPwd, newPwd);
-    if (!res.ok) {
-      setPwdError(res.error ?? 'Impossible de modifier le mot de passe.');
-      return;
+    setPwdSubmitting(true);
+    try {
+      const res = await onChangePassword(
+        currentPwd,
+        newPwd,
+        wantsEmail ? cleanNewEmail : undefined,
+      );
+      if (!res.ok) {
+        setPwdError(res.error ?? 'Impossible de mettre à jour les identifiants.');
+        return;
+      }
+      const successMsg =
+        res.data?.message ||
+        (wantsEmail && wantsPassword
+          ? 'E-mail et mot de passe mis à jour.'
+          : wantsEmail
+            ? 'Adresse e-mail mise à jour.'
+            : 'Mot de passe mis à jour.');
+      setPwdError(null);
+      setPwdSuccess(successMsg);
+      setNewAdminEmail('');
+      setCurrentPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      onToast(successMsg);
+    } finally {
+      setPwdSubmitting(false);
     }
-    setPwdError(null);
-    setCurrentPwd('');
-    setNewPwd('');
-    setConfirmPwd('');
-    onToast('Mot de passe mis à jour.');
   };
 
   const handleSaveNotifications = () => {
@@ -288,7 +337,7 @@ export function AdminSettings({
             <div className="flex items-center gap-2 text-white">
               <KeyRound className="w-4 h-4 text-[#20D65A]" />
               <h3 className="font-display font-semibold text-base">
-                Modification du mot de passe administrateur
+                E-mail et mot de passe administrateur
               </h3>
             </div>
             {pwdError && (
@@ -296,52 +345,126 @@ export function AdminSettings({
                 {pwdError}
               </div>
             )}
+            {pwdSuccess && (
+              <div className="flex items-start gap-2 rounded-xl bg-[#0F2417] border border-[#1F5530] px-4 py-2.5 text-xs text-[#86EFAC]">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-[#20D65A]" />
+                <span>{pwdSuccess}</span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <label className="block">
+                <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
+                  E-mail actuel
+                </span>
+                <input
+                  type="email"
+                  readOnly
+                  value={adminUser.email}
+                  className="w-full rounded-xl bg-[#0B0F0C]/70 border border-[#1E2621] px-3.5 py-2.5 text-sm text-[#C8D3CC] cursor-default outline-none"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
+                  Nouvel e-mail (optionnel)
+                </span>
+                <input
+                  type="email"
+                  value={newAdminEmail}
+                  onChange={(e) => setNewAdminEmail(e.target.value)}
+                  placeholder="Laisser vide pour conserver l’actuel"
+                  autoComplete="email"
+                  className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white placeholder:text-[#5F6963] focus:border-[#20D65A] outline-none"
+                />
+              </label>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <label className="block">
                 <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
                   Mot de passe actuel
                 </span>
-                <input
-                  type="password"
-                  required
-                  value={currentPwd}
-                  onChange={(e) => setCurrentPwd(e.target.value)}
-                  className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white focus:border-[#20D65A] outline-none"
-                />
+                <div className="relative">
+                  <input
+                    type={showCurrentPwd ? 'text' : 'password'}
+                    required
+                    value={currentPwd}
+                    onChange={(e) => setCurrentPwd(e.target.value)}
+                    autoComplete="current-password"
+                    placeholder="Requis pour valider"
+                    className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] pl-3.5 pr-10 py-2.5 text-sm text-white placeholder:text-[#5F6963] focus:border-[#20D65A] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentPwd((v) => !v)}
+                    aria-label={showCurrentPwd ? 'Masquer le mot de passe actuel' : 'Afficher le mot de passe actuel'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7B8580] hover:text-white transition-colors"
+                  >
+                    {showCurrentPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </label>
               <label className="block">
                 <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
-                  Nouveau mot de passe
+                  Nouveau mot de passe (optionnel)
                 </span>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={newPwd}
-                  onChange={(e) => setNewPwd(e.target.value)}
-                  className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white focus:border-[#20D65A] outline-none"
-                />
+                <div className="relative">
+                  <input
+                    type={showNewPwd ? 'text' : 'password'}
+                    minLength={8}
+                    value={newPwd}
+                    onChange={(e) => setNewPwd(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="8 caractères minimum"
+                    className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] pl-3.5 pr-10 py-2.5 text-sm text-white placeholder:text-[#5F6963] focus:border-[#20D65A] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPwd((v) => !v)}
+                    aria-label={showNewPwd ? 'Masquer le nouveau mot de passe' : 'Afficher le nouveau mot de passe'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7B8580] hover:text-white transition-colors"
+                  >
+                    {showNewPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </label>
               <label className="block">
                 <span className="block text-[11px] font-semibold uppercase tracking-wider text-[#9BA59F] mb-1.5">
                   Confirmer
                 </span>
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={confirmPwd}
-                  onChange={(e) => setConfirmPwd(e.target.value)}
-                  className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] px-3.5 py-2.5 text-sm text-white focus:border-[#20D65A] outline-none"
-                />
+                <div className="relative">
+                  <input
+                    type={showConfirmPwd ? 'text' : 'password'}
+                    minLength={8}
+                    value={confirmPwd}
+                    onChange={(e) => setConfirmPwd(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="Confirmer le nouveau"
+                    className="w-full rounded-xl bg-[#0B0F0C] border border-[#242D28] pl-3.5 pr-10 py-2.5 text-sm text-white placeholder:text-[#5F6963] focus:border-[#20D65A] outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPwd((v) => !v)}
+                    aria-label={showConfirmPwd ? 'Masquer la confirmation' : 'Afficher la confirmation'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7B8580] hover:text-white transition-colors"
+                  >
+                    {showConfirmPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
               </label>
             </div>
+            <p className="text-[11px] text-[#7B8580]">
+              Vous pouvez modifier uniquement l’e-mail, uniquement le mot de passe, ou les deux en même temps.
+            </p>
             <button
               type="submit"
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-xs font-bold"
+              disabled={pwdSubmitting}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] disabled:opacity-60 text-[#080A09] text-xs font-bold transition-colors"
             >
-              <Save className="w-3.5 h-3.5" />
-              Mettre à jour le mot de passe
+              {pwdSubmitting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {pwdSubmitting ? 'Mise à jour…' : 'Mettre à jour les identifiants'}
             </button>
           </form>
 

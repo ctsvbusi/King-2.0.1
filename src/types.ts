@@ -180,6 +180,10 @@ export interface ProjectRequest {
   attachments: AttachmentMeta[];
   timeline: string;
   budget: string;
+  referenceProjectId?: string;
+  referenceProjectTitle?: string;
+  referenceProjectType?: ProjectType;
+  referenceProjectCategory?: string;
   status: RequestStatus;
   createdAt: string;
   updatedAt: string;
