@@ -59,6 +59,7 @@ import {
 } from './supabaseAuthVerifier.ts';
 import {
   fetchProfileFromSupabase,
+  fetchProfileFromSupabaseResult,
   getSupabaseStatus,
   logSecurityEventToSupabase,
   revokeAllUserSessionsInSupabase,
@@ -394,6 +395,18 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     }
 
     const now = new Date().toISOString();
+    // Always query authoritative role/status from Supabase profiles (by UID then email)
+    // so promoting/suspending a user in Supabase applies immediately even on warm server instances.
+    const sbConfigured = getSupabaseStatus().configured;
+    let remoteRes = sbConfigured
+      ? await fetchProfileFromSupabaseResult({ supabaseUid: sb.uid })
+      : { ok: false as const, transient: true as const };
+    if (sbConfigured && remoteRes.ok && !remoteRes.profile) {
+      remoteRes = await fetchProfileFromSupabaseResult({ email: cleanEmail });
+    }
+    const remoteProfile = remoteRes.ok ? remoteRes.profile : null;
+    const preserveRoleOnUpsert = !remoteRes.ok;
+
     let account = findAccountBySupabaseUid(sb.uid);
     let isNewAccount = false;
 
@@ -401,24 +414,24 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       const existingByEmail = findAccountByEmail(cleanEmail);
       if (existingByEmail) {
         // Safe account linking because Supabase asserted email_confirmed_at !== null;
-        // existing server role is preserved and NEVER escalated.
+        // role/status follow Supabase profiles when readable, otherwise preserve existing local role.
         account = {
           ...existingByEmail,
           supabaseUid: sb.uid,
           firstName: existingByEmail.firstName || sb.firstName,
           lastName: existingByEmail.lastName || sb.lastName,
-          phone: existingByEmail.phone || sb.phone,
+          phone: existingByEmail.phone || remoteProfile?.phone || sb.phone,
+          role: remoteProfile ? remoteProfile.role : existingByEmail.role,
+          status: remoteProfile ? remoteProfile.status : existingByEmail.status,
+          suspensionReason: remoteProfile
+            ? remoteProfile.suspension_reason || undefined
+            : existingByEmail.suspensionReason,
           emailVerified: true,
           updatedAt: now,
           lastActiveAt: now,
         };
         upsertAccount(account);
       } else {
-        // Check Supabase profiles first so cold serverless instances preserve existing role/status (never downgrade an admin!)
-        const remoteProfile = await fetchProfileFromSupabase({
-          supabaseUid: sb.uid,
-          email: cleanEmail,
-        });
         const displayName = (
           remoteProfile?.display_name ||
           sb.name ||
@@ -489,7 +502,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         email: nextEmail,
         firstName: account.firstName || sb.firstName,
         lastName: account.lastName || sb.lastName,
-        phone: account.phone || sb.phone,
+        phone: account.phone || remoteProfile?.phone || sb.phone,
+        role: remoteProfile ? remoteProfile.role : account.role,
+        status: remoteProfile ? remoteProfile.status : account.status,
+        suspensionReason: remoteProfile
+          ? remoteProfile.suspension_reason || undefined
+          : account.suspensionReason,
         emailVerified: true,
         lastActiveAt: now,
         updatedAt: now,
@@ -517,17 +535,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    await upsertProfileInSupabase({
-      supabase_uid: sb.uid,
-      email: account.email,
-      display_name: account.name,
-      handle: account.handle,
-      phone: account.phone ?? null,
-      role: account.role,
-      status: account.status,
-      email_verified: true,
-      auth_provider: 'supabase',
-    });
+    await upsertProfileInSupabase(
+      {
+        supabase_uid: sb.uid,
+        email: account.email,
+        display_name: account.name,
+        handle: account.handle,
+        phone: account.phone ?? null,
+        role: account.role,
+        status: account.status,
+        email_verified: true,
+        auth_provider: 'supabase',
+      },
+      { preserveExistingRole: preserveRoleOnUpsert && !remoteProfile && !isNewAccount },
+    );
 
     const sbTtlHours = isRemembered
       ? account.role === 'admin'
@@ -704,10 +725,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           return;
         }
         const nowIso = new Date().toISOString();
-        const remoteProfile = await fetchProfileFromSupabase({
-          supabaseUid: sb.uid,
-          email: cleanEmail,
-        });
+        const sbConfigured = getSupabaseStatus().configured;
+        let remoteRes = sbConfigured
+          ? await fetchProfileFromSupabaseResult({ supabaseUid: sb.uid })
+          : { ok: false as const, transient: true as const };
+        if (sbConfigured && remoteRes.ok && !remoteRes.profile) {
+          remoteRes = await fetchProfileFromSupabaseResult({ email: cleanEmail });
+        }
+        const remoteProfile = remoteRes.ok ? remoteRes.profile : null;
         const displayName = (
           account?.name ||
           remoteProfile?.display_name ||
@@ -723,13 +748,19 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           .replace(/[\u0300-\u036f]/g, '')
           .replace(/[^a-z0-9]+/g, '.')
           .replace(/^\.+|\.+$/g, '');
-        // Strictly preserve existing server role/status; default brand new accounts to 'client'
+        const isBrandNewSbAccount = !account && !remoteProfile;
+        // Strictly honor authoritative Supabase profiles role/status; default brand new accounts to 'client'
         account = account
           ? {
               ...account,
               supabaseUid: account.supabaseUid || sb.uid,
               emailVerified: true,
               phone: account.phone || remoteProfile?.phone || sb.phone,
+              role: remoteProfile ? remoteProfile.role : account.role,
+              status: remoteProfile ? remoteProfile.status : account.status,
+              suspensionReason: remoteProfile
+                ? remoteProfile.suspension_reason || undefined
+                : account.suspensionReason,
               updatedAt: nowIso,
               lastActiveAt: nowIso,
             }
@@ -752,17 +783,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
               lastActiveAt: nowIso,
             };
         upsertAccount(account);
-        await upsertProfileInSupabase({
-          supabase_uid: sb.uid,
-          email: account.email,
-          display_name: account.name,
-          handle: account.handle,
-          phone: account.phone ?? null,
-          role: account.role,
-          status: account.status,
-          email_verified: true,
-          auth_provider: 'supabase',
-        });
+        await upsertProfileInSupabase(
+          {
+            supabase_uid: sb.uid,
+            email: account.email,
+            display_name: account.name,
+            handle: account.handle,
+            phone: account.phone ?? null,
+            role: account.role,
+            status: account.status,
+            email_verified: true,
+            auth_provider: 'supabase',
+          },
+          { preserveExistingRole: !remoteRes.ok && !isBrandNewSbAccount },
+        );
         valid = true;
         authProvider = 'supabase';
       } else if (sbCheck.code === 'EMAIL_NOT_VERIFIED') {

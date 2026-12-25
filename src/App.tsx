@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdminActivityLog } from './components/admin/AdminActivityLog';
 import { AdminDashboard } from './components/admin/AdminDashboard';
 import { AdminDiscussions } from './components/admin/AdminDiscussions';
@@ -173,6 +173,30 @@ export default function App() {
     });
     return unsubscribe;
   }, []);
+
+  // Automatically redirect to /admin on a fresh sign-in into a server-verified admin account
+  // (covers Google OAuth / Supabase callback as well as password login) without trapping
+  // an already signed-in admin who navigates back to the client view.
+  const prevAuthUserIdRef = useRef<string | null>(null);
+  const authInitializedRef = useRef(false);
+  useEffect(() => {
+    const nextId = currentUser?.id ?? null;
+    if (!authInitializedRef.current) {
+      authInitializedRef.current = true;
+      prevAuthUserIdRef.current = nextId;
+      return;
+    }
+    const prevId = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = nextId;
+    if (!prevId && nextId && currentUser?.role === 'admin' && space !== 'admin') {
+      setSpace('admin');
+      setCurrentPath('/admin');
+      if (typeof window !== 'undefined' && normalizePath(window.location.pathname) !== '/admin') {
+        window.history.pushState({}, '', '/admin');
+      }
+      setAdminTab('projects');
+    }
+  }, [currentUser?.id, currentUser?.role, space]);
 
   useEffect(() => {
     if (!toast) return;

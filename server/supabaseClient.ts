@@ -199,11 +199,11 @@ export async function logSecurityEventToSupabase(event: {
   return res.ok;
 }
 
-export async function fetchProfileFromSupabase(query: {
+export async function fetchProfileFromSupabaseResult(query: {
   supabaseUid?: string;
   email?: string;
-}): Promise<SupabaseProfileRow | null> {
-  if (!getSupabaseStatus().configured) return null;
+}): Promise<{ ok: true; profile: SupabaseProfileRow | null } | { ok: false; transient: true }> {
+  if (!getSupabaseStatus().configured) return { ok: false, transient: true };
   const select =
     'supabase_uid,firebase_uid,email,display_name,handle,phone,role,status,email_verified,suspension_reason,auth_provider,created_at,updated_at,last_active_at';
   let filter = '';
@@ -212,22 +212,34 @@ export async function fetchProfileFromSupabase(query: {
   } else if (query.email && query.email.trim()) {
     filter = `email=eq.${encodeURIComponent(query.email.trim().toLowerCase())}`;
   } else {
-    return null;
+    return { ok: true, profile: null };
   }
   const res = await supabaseRequest(
     `/rest/v1/profiles?select=${select}&${filter}&limit=1`,
     { method: 'GET' },
   );
-  if (!res.ok || !Array.isArray(res.json) || res.json.length === 0) return null;
+  if (!res.ok) return { ok: false, transient: true };
+  if (!Array.isArray(res.json) || res.json.length === 0) return { ok: true, profile: null };
   const row = res.json[0] as SupabaseProfileRow;
-  if (!row?.email) return null;
+  if (!row?.email) return { ok: true, profile: null };
   return {
-    ...row,
-    email: row.email.trim().toLowerCase(),
-    role: row.role === 'admin' ? 'admin' : 'client',
-    status:
-      row.status === 'suspended' || row.status === 'banned' ? row.status : 'active',
+    ok: true,
+    profile: {
+      ...row,
+      email: row.email.trim().toLowerCase(),
+      role: row.role === 'admin' ? 'admin' : 'client',
+      status:
+        row.status === 'suspended' || row.status === 'banned' ? row.status : 'active',
+    },
   };
+}
+
+export async function fetchProfileFromSupabase(query: {
+  supabaseUid?: string;
+  email?: string;
+}): Promise<SupabaseProfileRow | null> {
+  const res = await fetchProfileFromSupabaseResult(query);
+  return res.ok ? res.profile : null;
 }
 
 export async function upsertProfileInSupabase(profile: {
@@ -241,7 +253,7 @@ export async function upsertProfileInSupabase(profile: {
   status: 'active' | 'suspended' | 'banned';
   email_verified?: boolean;
   auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
-}): Promise<boolean> {
+}, options?: { preserveExistingRole?: boolean }): Promise<boolean> {
   // Always conflict on `email` (full UNIQUE constraint); idx_profiles_supabase_uid_unique is partial
   // and PostgREST/PostgreSQL rejects ON CONFLICT targeting partial unique indexes.
   const payload: Record<string, unknown> = {
@@ -250,6 +262,11 @@ export async function upsertProfileInSupabase(profile: {
   };
   if (payload.handle === undefined) delete payload.handle;
   if (payload.phone === undefined) delete payload.phone;
+  if (options?.preserveExistingRole) {
+    // On transient profile-read failure, omit role/status so an existing admin row is never downgraded
+    delete payload.role;
+    delete payload.status;
+  }
   const res = await supabaseRequest('/rest/v1/profiles?on_conflict=email', {
     method: 'POST',
     prefer: 'resolution=merge-duplicates,return=minimal',
