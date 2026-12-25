@@ -15,10 +15,13 @@ import { validateSupabaseUrl } from './supabaseClient.ts';
  *   with `persistSession: false` and `autoRefreshToken: false`.
  */
 
+export type SupabaseAppRole = 'admin' | 'client';
+
 export interface VerifiedSupabasePayload {
   uid: string;
   email?: string;
   emailVerified: boolean;
+  appRole?: SupabaseAppRole;
   name?: string;
   firstName?: string;
   lastName?: string;
@@ -27,6 +30,17 @@ export interface VerifiedSupabasePayload {
   signInProvider?: string;
   issuedAt?: number;
   lastSignInAt?: number;
+}
+
+/**
+ * Extracts role strictly from Supabase Auth server-controlled `app_metadata`
+ * (`auth.users.raw_app_meta_data`). NEVER reads user-editable `user_metadata`.
+ */
+function extractSupabaseAppRole(appMeta: Record<string, unknown>): SupabaseAppRole | undefined {
+  const rawRole = typeof appMeta.role === 'string' ? appMeta.role.trim().toLowerCase() : '';
+  if (rawRole === 'admin') return 'admin';
+  if (rawRole === 'client') return 'client';
+  return undefined;
 }
 
 let cachedVerifyClient: { key: string; client: SupabaseClient } | null = null;
@@ -186,6 +200,7 @@ export async function verifySupabaseAccessToken(
           : undefined;
     const provider =
       typeof appMeta.provider === 'string' ? appMeta.provider : undefined;
+    const appRole = extractSupabaseAppRole(appMeta);
 
     return {
       ok: true,
@@ -193,6 +208,7 @@ export async function verifySupabaseAccessToken(
         uid: user.id,
         email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : undefined,
         emailVerified: Boolean(user.email_confirmed_at),
+        appRole,
         name: nameCandidate,
         firstName: firstNameCandidate,
         lastName: lastNameCandidate,
@@ -375,6 +391,7 @@ export async function verifySupabaseUserPasswordWithUser(
         uid: user.id,
         email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : email.trim().toLowerCase(),
         emailVerified: Boolean(user.email_confirmed_at),
+        appRole: extractSupabaseAppRole(appMeta),
         name: nameCandidate,
         firstName:
           typeof meta.first_name === 'string' && meta.first_name.trim()
