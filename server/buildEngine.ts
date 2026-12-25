@@ -28,11 +28,11 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-// Cloud Run HTTP/1.1 request body ceiling is ~32 MiB; keep a safe margin.
-export const MAX_ARCHIVE_BYTES = 30 * 1024 * 1024; // 30 MB compressed
+// Note: Cloud Run HTTP/1.1 front-end proxy enforces ~32 MiB per single request unless HTTP/2 or chunked upload is used.
+export const MAX_ARCHIVE_BYTES = 60 * 1024 * 1024; // 60 MB compressed
 const MAX_ENTRIES = 5000;
-const MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024; // 25 MB uncompressed per file
-const MAX_TOTAL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024; // 200 MB total uncompressed
+const MAX_SINGLE_FILE_BYTES = 50 * 1024 * 1024; // 50 MB uncompressed per file
+const MAX_TOTAL_UNCOMPRESSED_BYTES = 350 * 1024 * 1024; // 350 MB total uncompressed
 const MAX_LOG_BUFFER_CHARS = 180_000;
 const INSTALL_TIMEOUT_MS = 180_000; // 3 min
 const BUILD_TIMEOUT_MS = 120_000; // 2 min
@@ -288,6 +288,11 @@ function detectTechStack(pkg: PackageJsonShape, framework: FrameworkKind): {
   record('framer-motion', 'Framer Motion');
   record('recharts', 'Recharts');
   record('three', 'Three.js');
+  record('@react-three/fiber', 'React Three Fiber');
+  record('@react-three/drei', 'Drei');
+  record('@babylonjs/core', 'Babylon.js');
+  record('babylonjs', 'Babylon.js');
+  record('aframe', 'A-Frame');
   if (techStack.size === 0 && framework !== 'unknown') {
     techStack.add(framework);
   }
@@ -714,7 +719,7 @@ export async function extractZipSafely(
       throw new BuildStageError(
         'archive_too_large',
         'extract',
-        `Fichier trop volumineux dans l'archive : « ${normalizedName} » (${Math.round(data.length / (1024 * 1024))} Mo, limite 25 Mo).`,
+        `Fichier trop volumineux dans l'archive : « ${normalizedName} » (${Math.round(data.length / (1024 * 1024))} Mo, limite ${Math.round(MAX_SINGLE_FILE_BYTES / (1024 * 1024))} Mo).`,
         'archive',
       );
     }
@@ -810,6 +815,7 @@ const KNOWN_BINARY_EXTS = new Set([
   'pdf', 'zip', 'gz', 'tar', 'rar', '7z',
   'mp3', 'wav', 'ogg', 'mp4', 'webm', 'mov', 'avi',
   'wasm', 'exe', 'dll', 'so', 'dylib', 'bin',
+  'glb', 'hdr', 'exr', 'fbx', 'stl', 'ply', 'usdz', 'ktx2', 'dds', 'drc', 'basis', 'env',
 ]);
 
 function isLikelyBinary(ext: string, buffer: Buffer): boolean {

@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -68,7 +69,7 @@ import { isSupabaseAuthVerifierConfigured } from './server/supabaseAuthVerifier.
 const MAX_SOURCE_TEXT_BYTES = 1024 * 1024; // 1 MB text read ceiling for source viewer
 const SAFE_PREVIEW_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
 const PREVIEW_SANDBOX_CSP =
-  "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads; default-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https:; object-src 'none';";
+  "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads; default-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline' https:; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' data: blob: https:; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; font-src 'self' data: blob: https:; connect-src 'self' data: blob: https:; worker-src 'self' blob: data:; object-src 'none';";
 
 function isZipMagicBytes(buf: Buffer): boolean {
   if (buf.length < 4) return false;
@@ -349,6 +350,29 @@ const MIME_TYPES: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.webm': 'video/webm',
   '.wasm': 'application/wasm',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.hdr': 'application/octet-stream',
+  '.exr': 'image/x-exr',
+  '.bin': 'application/octet-stream',
+  '.obj': 'text/plain; charset=utf-8',
+  '.mtl': 'text/plain; charset=utf-8',
+  '.fbx': 'application/octet-stream',
+  '.stl': 'model/stl',
+  '.dae': 'model/vnd.collada+xml',
+  '.ply': 'application/octet-stream',
+  '.usdz': 'model/vnd.usdz+zip',
+  '.ktx2': 'image/ktx2',
+  '.dds': 'image/vnd.ms-dds',
+  '.env': 'application/octet-stream',
+  '.drc': 'application/octet-stream',
+  '.basis': 'application/octet-stream',
+  '.glsl': 'text/plain; charset=utf-8',
+  '.vert': 'text/plain; charset=utf-8',
+  '.frag': 'text/plain; charset=utf-8',
+  '.wgsl': 'text/plain; charset=utf-8',
+  '.vs': 'text/plain; charset=utf-8',
+  '.fs': 'text/plain; charset=utf-8',
   '.xml': 'application/xml',
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
@@ -561,8 +585,14 @@ async function startServer() {
   const uploadLimiter = createRateLimiter({
     name: 'zip-upload',
     windowMs: 10 * 60_000,
-    maxRequests: 10,
+    maxRequests: 15,
     riskPointsOnHit: 25,
+  });
+  const chunkLimiter = createRateLimiter({
+    name: 'zip-chunk-upload',
+    windowMs: 10 * 60_000,
+    maxRequests: 240,
+    riskPointsOnHit: 20,
   });
   const downloadLimiter = createRateLimiter({
     name: 'source-download',
@@ -723,6 +753,504 @@ async function startServer() {
     res.json(listQueueJobs());
   });
 
+  const CHUNK_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB per chunk (safely below Cloud Run ~32 MiB HTTP/1.1 ceiling)
+  const MAX_CHUNK_COUNT = 64;
+  const UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000;
+  const UPLOAD_SESSIONS_ROOT = path.join(path.resolve(process.cwd(), 'storage'), 'upload-sessions');
+
+  interface ChunkUploadSession {
+    uploadId: string;
+    userId: string;
+    fileName: string;
+    projectId: string;
+    projectTitle: string;
+    allowStatic: boolean;
+    totalSize: number;
+    totalChunks: number;
+    receivedChunks: Record<number, number>;
+    createdAtMs: number;
+    updatedAtMs: number;
+  }
+
+  const chunkSessions = new Map<string, ChunkUploadSession>();
+
+  function getUploadSessionDir(uploadId: string): string | null {
+    if (!isValidId(uploadId)) return null;
+    return resolveConfinedPath(UPLOAD_SESSIONS_ROOT, uploadId);
+  }
+
+  function cleanupUploadSession(uploadId: string): void {
+    chunkSessions.delete(uploadId);
+    const dir = getUploadSessionDir(uploadId);
+    if (!dir) return;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  function pruneExpiredUploadSessions(): void {
+    const now = Date.now();
+    for (const [id, sess] of chunkSessions.entries()) {
+      if (now - sess.updatedAtMs > UPLOAD_SESSION_TTL_MS) {
+        cleanupUploadSession(id);
+      }
+    }
+    try {
+      if (fs.existsSync(UPLOAD_SESSIONS_ROOT)) {
+        for (const entry of fs.readdirSync(UPLOAD_SESSIONS_ROOT, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          if (chunkSessions.has(entry.name)) continue;
+          const full = path.join(UPLOAD_SESSIONS_ROOT, entry.name);
+          try {
+            const st = fs.statSync(full);
+            if (now - st.mtimeMs > UPLOAD_SESSION_TTL_MS) {
+              fs.rmSync(full, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function sanitizeUploadMeta(input: {
+    fileName?: string;
+    projectId?: string;
+    projectTitle?: string;
+    allowStatic?: boolean;
+  }) {
+    const rawFileName = String(input.fileName || 'project.zip');
+    let decodedName = rawFileName;
+    try {
+      decodedName = decodeURIComponent(rawFileName);
+    } catch {
+      decodedName = rawFileName;
+    }
+    const safeFileName =
+      path.basename(decodedName).replace(/[^\w.\- ()]/g, '_').slice(0, 120) || 'project.zip';
+    const reqProjectId = String(input.projectId || '').trim();
+    const projectId = isValidId(reqProjectId) ? reqProjectId : generateProjectSlugId();
+    const rawTitle = String(input.projectTitle || '');
+    let projectTitle = safeFileName.replace(/\.zip$/i, '');
+    try {
+      const decoded = decodeURIComponent(rawTitle).trim();
+      if (decoded) projectTitle = decoded.slice(0, 100);
+    } catch {
+      // keep fallback
+    }
+    return {
+      safeFileName,
+      projectId,
+      projectTitle,
+      allowStatic: Boolean(input.allowStatic),
+    };
+  }
+
+  function enqueueArchiveBuildRecord(
+    req: Request,
+    params: {
+      buildId: string;
+      projectId: string;
+      projectTitle: string;
+      version: number;
+      safeFileName: string;
+      archiveSize: number;
+      archivePath: string;
+      allowStatic: boolean;
+    },
+  ): BuildRecord {
+    const now = new Date().toISOString();
+    const record: BuildRecord = {
+      id: params.buildId,
+      projectId: params.projectId,
+      projectTitle: params.projectTitle,
+      version: params.version,
+      fileName: params.safeFileName,
+      archiveSize: params.archiveSize,
+      mode: params.allowStatic ? 'static' : 'compiled',
+      framework: 'unknown',
+      packageManager: 'npm',
+      detectedTitle: null,
+      detectedDescription: null,
+      detectedTechStack: [],
+      detectedVersions: {},
+      buildStatus: 'queued',
+      publishStatus: 'unpublished',
+      previewUrl: null,
+      entryFile: null,
+      outputStats: null,
+      canRetry: true,
+      attempts: 0,
+      maxAttempts: MAX_BUILD_ATTEMPTS,
+      logs: [
+        {
+          ts: now,
+          stage: 'queue',
+          level: 'info',
+          message: `Archive « ${params.safeFileName} » (${(params.archiveSize / 1024).toFixed(1)} Ko) enregistrée dans la file persistante (v${params.version}).`,
+        },
+      ],
+      createdAt: now,
+    };
+
+    saveBuild(record);
+    saveQueueJob({
+      buildId: params.buildId,
+      projectId: params.projectId,
+      version: params.version,
+      archivePath: params.archivePath,
+      allowStaticWithoutPackageJson: params.allowStatic,
+      status: 'queued',
+      attempts: 0,
+      maxAttempts: MAX_BUILD_ATTEMPTS,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    recordSecurityEvent({
+      eventType: 'admin_action',
+      userId: req.authCtx?.userId,
+      userEmail: req.authCtx?.email,
+      ip: getClientIp(req),
+      endpoint: req.path,
+      method: req.method,
+      riskScore: 10,
+      decision: 'allowed',
+      reason: `Upload ZIP accepté pour compilation (${params.safeFileName}, v${params.version}).`,
+    });
+    dispatchQueue();
+    return record;
+  }
+
+  // Initialize a chunked ZIP upload session (handles archives up to MAX_ARCHIVE_BYTES safely across Cloud Run ~32 MiB limit)
+  app.post(
+    '/api/builds/upload/init',
+    requireSafeOriginHeader,
+    uploadLimiter,
+    requireAdmin,
+    express.json({ limit: '16kb' }),
+    (req: Request, res: Response) => {
+      pruneExpiredUploadSessions();
+      const body = (req.body || {}) as {
+        fileName?: string;
+        totalSize?: number;
+        totalChunks?: number;
+        projectId?: string;
+        projectTitle?: string;
+        allowStaticWithoutPackageJson?: boolean;
+      };
+      const totalSize = Number(body.totalSize);
+      const totalChunks = Number(body.totalChunks);
+      if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'client',
+          error: 'Taille totale de l’archive invalide.',
+        });
+        return;
+      }
+      if (totalSize > MAX_ARCHIVE_BYTES) {
+        const maxMb = Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024));
+        res.status(413).json({
+          errorCode: 'archive_too_large',
+          errorOrigin: 'archive',
+          error: `Archive trop volumineuse (${(totalSize / (1024 * 1024)).toFixed(1)} Mo, limite serveur : ${maxMb} Mo).`,
+        });
+        return;
+      }
+      const expectedMinChunks = Math.ceil(totalSize / CHUNK_UPLOAD_BYTES);
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks < expectedMinChunks ||
+        totalChunks > MAX_CHUNK_COUNT
+      ) {
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'client',
+          error: 'Nombre de segments d’upload invalide.',
+        });
+        return;
+      }
+
+      const meta = sanitizeUploadMeta({
+        fileName: body.fileName,
+        projectId: body.projectId,
+        projectTitle: body.projectTitle,
+        allowStatic: body.allowStaticWithoutPackageJson,
+      });
+      const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+      const sessionDir = getUploadSessionDir(uploadId);
+      if (!sessionDir) {
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: 'Impossible de créer la session de téléversement.',
+        });
+        return;
+      }
+      try {
+        ensureStorageDirs();
+        fs.mkdirSync(sessionDir, { recursive: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur disque';
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: `Impossible de réserver l’espace temporaire : ${msg}`,
+        });
+        return;
+      }
+
+      const now = Date.now();
+      chunkSessions.set(uploadId, {
+        uploadId,
+        userId: req.authCtx!.userId,
+        fileName: meta.safeFileName,
+        projectId: meta.projectId,
+        projectTitle: meta.projectTitle,
+        allowStatic: meta.allowStatic,
+        totalSize,
+        totalChunks,
+        receivedChunks: {},
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+
+      res.status(201).json({
+        uploadId,
+        chunkSize: CHUNK_UPLOAD_BYTES,
+        totalChunks,
+      });
+    },
+  );
+
+  // Upload a single binary chunk (max 4 MB)
+  app.put(
+    '/api/builds/upload/:uploadId/chunk/:index',
+    requireSafeOriginHeader,
+    chunkLimiter,
+    requireAdmin,
+    express.raw({
+      type: () => true,
+      limit: '6mb',
+    }),
+    (req: Request, res: Response) => {
+      const uploadId = req.params.uploadId;
+      const idx = Number(req.params.index);
+      const session = chunkSessions.get(uploadId);
+      if (!session || session.userId !== req.authCtx?.userId) {
+        res.status(404).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'server',
+          error: 'Session d’upload introuvable ou expirée.',
+        });
+        return;
+      }
+      if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'client',
+          error: 'Index de segment invalide.',
+        });
+        return;
+      }
+      const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (chunkBuf.length === 0 || chunkBuf.length > CHUNK_UPLOAD_BYTES) {
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'client',
+          error: 'Taille de segment invalide.',
+        });
+        return;
+      }
+      if (idx === 0 && !isZipMagicBytes(chunkBuf)) {
+        cleanupUploadSession(uploadId);
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'archive',
+          error: 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).',
+        });
+        return;
+      }
+      let currentSum = 0;
+      for (const [k, sz] of Object.entries(session.receivedChunks)) {
+        if (Number(k) !== idx) currentSum += sz;
+      }
+      if (currentSum + chunkBuf.length > session.totalSize || currentSum + chunkBuf.length > MAX_ARCHIVE_BYTES) {
+        cleanupUploadSession(uploadId);
+        res.status(413).json({
+          errorCode: 'archive_too_large',
+          errorOrigin: 'archive',
+          error: 'La taille cumulée des segments dépasse la taille annoncée de l’archive.',
+        });
+        return;
+      }
+      const sessionDir = getUploadSessionDir(uploadId);
+      const partPath = sessionDir ? resolveConfinedPath(sessionDir, `chunk_${idx}.part`) : null;
+      if (!partPath) {
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: 'Chemin de segment invalide.',
+        });
+        return;
+      }
+      try {
+        fs.writeFileSync(partPath, chunkBuf);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: `Échec d’enregistrement du segment ${idx + 1} : ${msg}`,
+        });
+        return;
+      }
+      session.receivedChunks[idx] = chunkBuf.length;
+      session.updatedAtMs = Date.now();
+      const receivedBytes = currentSum + chunkBuf.length;
+      res.status(200).json({
+        ok: true,
+        index: idx,
+        receivedChunks: Object.keys(session.receivedChunks).length,
+        receivedBytes,
+      });
+    },
+  );
+
+  // Assemble uploaded chunks sequentially on disk (no full-file RAM buffer) & enqueue build
+  app.post(
+    '/api/builds/upload/:uploadId/complete',
+    requireSafeOriginHeader,
+    uploadLimiter,
+    requireAdmin,
+    (req: Request, res: Response) => {
+      const uploadId = req.params.uploadId;
+      const session = chunkSessions.get(uploadId);
+      if (!session || session.userId !== req.authCtx?.userId) {
+        res.status(404).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'server',
+          error: 'Session d’upload introuvable ou expirée.',
+        });
+        return;
+      }
+      const sessionDir = getUploadSessionDir(uploadId);
+      if (!sessionDir) {
+        cleanupUploadSession(uploadId);
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: 'Dossier temporaire invalide.',
+        });
+        return;
+      }
+      for (let i = 0; i < session.totalChunks; i += 1) {
+        if (!(i in session.receivedChunks)) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: `Segment manquant (${i + 1}/${session.totalChunks}). Veuillez réessayer l’envoi.`,
+          });
+          return;
+        }
+      }
+
+      const buildId = generateBuildId();
+      const version = getNextVersionForProject(session.projectId);
+      const archivePath = getQueuedArchivePath(buildId);
+      if (!archivePath) {
+        cleanupUploadSession(uploadId);
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: 'Impossible de réserver un emplacement sécurisé pour l’archive.',
+        });
+        return;
+      }
+
+      let totalWritten = 0;
+      let firstFour = Buffer.alloc(0);
+      let outFd: number | null = null;
+      try {
+        ensureStorageDirs();
+        outFd = fs.openSync(archivePath, 'w');
+        for (let i = 0; i < session.totalChunks; i += 1) {
+          const partPath = resolveConfinedPath(sessionDir, `chunk_${i}.part`);
+          if (!partPath || !fs.existsSync(partPath)) {
+            throw new Error(`Segment ${i + 1} introuvable sur le disque.`);
+          }
+          const partBuf = fs.readFileSync(partPath);
+          if (i === 0) {
+            firstFour = partBuf.subarray(0, 4);
+          }
+          totalWritten += partBuf.length;
+          if (totalWritten > MAX_ARCHIVE_BYTES) {
+            throw new Error('Archive assemblée dépassant la limite autorisée.');
+          }
+          fs.writeSync(outFd, partBuf);
+        }
+        fs.closeSync(outFd);
+        outFd = null;
+      } catch (err) {
+        if (outFd !== null) {
+          try { fs.closeSync(outFd); } catch { /* ignore */ }
+        }
+        try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+        cleanupUploadSession(uploadId);
+        const msg = err instanceof Error ? err.message : 'Erreur d’assemblage';
+        recordServerError('upload-assemble', msg);
+        res.status(500).json({
+          errorCode: 'storage_error',
+          errorOrigin: 'storage',
+          error: `Échec de l’assemblage de l’archive : ${msg}`,
+        });
+        return;
+      }
+
+      if (totalWritten !== session.totalSize || !isZipMagicBytes(firstFour)) {
+        try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+        cleanupUploadSession(uploadId);
+        res.status(400).json({
+          errorCode: 'invalid_archive',
+          errorOrigin: 'archive',
+          error: !isZipMagicBytes(firstFour)
+            ? 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).'
+            : 'Archive incomplète après assemblage. Veuillez relancer l’importation.',
+        });
+        return;
+      }
+
+      const record = enqueueArchiveBuildRecord(req, {
+        buildId,
+        projectId: session.projectId,
+        projectTitle: session.projectTitle,
+        version,
+        safeFileName: session.fileName,
+        archiveSize: totalWritten,
+        archivePath,
+        allowStatic: session.allowStatic,
+      });
+      cleanupUploadSession(uploadId);
+      res.status(202).json(record);
+    },
+  );
+
+  // Abort & clean up a partial chunked upload session
+  app.delete('/api/builds/upload/:uploadId', requireSafeOriginHeader, requireAdmin, (req: Request, res: Response) => {
+    const uploadId = req.params.uploadId;
+    const session = chunkSessions.get(uploadId);
+    if (session && session.userId === req.authCtx?.userId) {
+      cleanupUploadSession(uploadId);
+    }
+    res.status(204).end();
+  });
+
   // Upload raw ZIP & enqueue isolated build worker (admin-only + rate limit + magic-byte validation)
   app.post(
     '/api/builds/upload',
@@ -785,32 +1313,15 @@ async function startServer() {
         return;
       }
 
-      const rawFileName = String(req.headers['x-file-name'] || 'project.zip');
-      let decodedName = rawFileName;
-      try {
-        decodedName = decodeURIComponent(rawFileName);
-      } catch {
-        decodedName = rawFileName;
-      }
-      const safeFileName = path.basename(decodedName).replace(/[^\w.\- ()]/g, '_').slice(0, 120) || 'project.zip';
-
-      const reqProjectId = String(req.headers['x-project-id'] || '').trim();
-      const projectId = isValidId(reqProjectId) ? reqProjectId : generateProjectSlugId();
-
-      const rawTitle = String(req.headers['x-project-title'] || '');
-      let projectTitle = safeFileName.replace(/\.zip$/i, '');
-      try {
-        const decoded = decodeURIComponent(rawTitle).trim();
-        if (decoded) projectTitle = decoded.slice(0, 100);
-      } catch {
-        // keep fallback
-      }
-
-      const allowStatic = String(req.headers['x-allow-static'] || '') === '1';
+      const meta = sanitizeUploadMeta({
+        fileName: String(req.headers['x-file-name'] || 'project.zip'),
+        projectId: String(req.headers['x-project-id'] || '').trim(),
+        projectTitle: String(req.headers['x-project-title'] || ''),
+        allowStatic: String(req.headers['x-allow-static'] || '') === '1',
+      });
 
       const buildId = generateBuildId();
-      const version = getNextVersionForProject(projectId);
-      const now = new Date().toISOString();
+      const version = getNextVersionForProject(meta.projectId);
       const archivePath = getQueuedArchivePath(buildId);
 
       if (!archivePath) {
@@ -837,65 +1348,16 @@ async function startServer() {
         return;
       }
 
-      const record: BuildRecord = {
-        id: buildId,
-        projectId,
-        projectTitle,
-        version,
-        fileName: safeFileName,
-        archiveSize: rawBuffer.length,
-        mode: allowStatic ? 'static' : 'compiled',
-        framework: 'unknown',
-        packageManager: 'npm',
-        detectedTitle: null,
-        detectedDescription: null,
-        detectedTechStack: [],
-        detectedVersions: {},
-        buildStatus: 'queued',
-        publishStatus: 'unpublished',
-        previewUrl: null,
-        entryFile: null,
-        outputStats: null,
-        canRetry: true,
-        attempts: 0,
-        maxAttempts: MAX_BUILD_ATTEMPTS,
-        logs: [
-          {
-            ts: now,
-            stage: 'queue',
-            level: 'info',
-            message: `Archive « ${safeFileName} » (${(rawBuffer.length / 1024).toFixed(1)} Ko) enregistrée dans la file persistante (v${version}).`,
-          },
-        ],
-        createdAt: now,
-      };
-
-      saveBuild(record);
-      saveQueueJob({
+      const record = enqueueArchiveBuildRecord(req, {
         buildId,
-        projectId,
+        projectId: meta.projectId,
+        projectTitle: meta.projectTitle,
         version,
+        safeFileName: meta.safeFileName,
+        archiveSize: rawBuffer.length,
         archivePath,
-        allowStaticWithoutPackageJson: allowStatic,
-        status: 'queued',
-        attempts: 0,
-        maxAttempts: MAX_BUILD_ATTEMPTS,
-        createdAt: now,
-        updatedAt: now,
+        allowStatic: meta.allowStatic,
       });
-
-      recordSecurityEvent({
-        eventType: 'admin_action',
-        userId: req.authCtx?.userId,
-        userEmail: req.authCtx?.email,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 10,
-        decision: 'allowed',
-        reason: `Upload ZIP accepté pour compilation (${safeFileName}, v${version}).`,
-      });
-      dispatchQueue();
       res.status(202).json(record);
     },
   );
@@ -1583,7 +2045,7 @@ function normalizeLocalAsset(val){
 function isMediaLike(el,attr){
   var tag=(el&&el.tagName||'').toLowerCase();
   if(attr==='poster')return true;
-  if(attr==='src'&&(tag==='img'||tag==='video'||tag==='audio'||tag==='source'))return true;
+  if(attr==='src'&&(tag==='img'||tag==='video'||tag==='audio'||tag==='source'||tag==='model-viewer'||tag==='a-asset-item'))return true;
   if(attr==='href'&&tag==='link'){
     var rel=((el.getAttribute&&el.getAttribute('rel'))||'').toLowerCase();
     return rel.indexOf('icon')>=0||rel.indexOf('apple-touch-icon')>=0;
@@ -1689,7 +2151,7 @@ try{
 if(typeof window.fetch==='function'){
   var origFetch=window.fetch.bind(window);
   window.fetch=function(input,init){
-    var urlStr=typeof input==='string'?input:(input&&typeof input.url==='string'?input.url:'');
+    var urlStr=typeof input==='string'?input:(input&&typeof input.href==='string'?input.href:(input&&typeof input.url==='string'?input.url:''));
     var norm=normalizeLocalAsset(urlStr);
     if(!norm){return origFetch(input,init);}
     return new Promise(function(resolve,reject){
@@ -1717,6 +2179,111 @@ if(typeof window.fetch==='function'){
   };
 }
 
+if(typeof window.XMLHttpRequest==='function'){
+  var OrigXHR=window.XMLHttpRequest;
+  window.XMLHttpRequest=function(){
+    var real=new OrigXHR();
+    var bridgeNorm=null;
+    var bridgeRespType='';
+    var bridgeHeaders={};
+    var fakeState={status:0,statusText:'',readyState:0,response:null,responseText:'',responseURL:'',onreadystatechange:null,onload:null,onerror:null,onprogress:null};
+    var listeners={};
+    var fire=function(name,evt){
+      if(typeof fakeState['on'+name]==='function'){try{fakeState['on'+name](evt);}catch(_){}}
+      var list=listeners[name];
+      if(list){for(var i=0;i<list.length;i++){try{list[i](evt);}catch(_){}}}
+    };
+    var origOpen=real.open.bind(real);
+    var origSend=real.send.bind(real);
+    var wrap={
+      UNSENT:0,OPENED:1,HEADERS_RECEIVED:2,LOADING:3,DONE:4,
+      open:function(method,url,async){
+        var u=typeof url==='string'?url:(url&&typeof url.href==='string'?url.href:'');
+        var n=normalizeLocalAsset(u);
+        if(n&&async!==false&&String(method||'GET').toUpperCase()==='GET'){
+          bridgeNorm=n;
+          fakeState.readyState=1;
+          fakeState.responseURL=u;
+          return;
+        }
+        bridgeNorm=null;
+        return origOpen.apply(real,arguments);
+      },
+      setRequestHeader:function(k,v){if(bridgeNorm){bridgeHeaders[k]=v;return;}return real.setRequestHeader(k,v);},
+      getResponseHeader:function(k){if(bridgeNorm){return bridgeHeaders[String(k||'').toLowerCase()]||null;}return real.getResponseHeader(k);},
+      getAllResponseHeaders:function(){if(bridgeNorm){return Object.keys(bridgeHeaders).map(function(k){return k+': '+bridgeHeaders[k];}).join('\\r\\n');}return real.getAllResponseHeaders();},
+      overrideMimeType:function(m){if(!bridgeNorm&&real.overrideMimeType)return real.overrideMimeType(m);},
+      abort:function(){if(!bridgeNorm)return real.abort();},
+      addEventListener:function(name,fn){if(!bridgeNorm)return real.addEventListener(name,fn);if(!listeners[name])listeners[name]=[];listeners[name].push(fn);},
+      removeEventListener:function(name,fn){if(!bridgeNorm)return real.removeEventListener(name,fn);if(!listeners[name])return;listeners[name]=listeners[name].filter(function(x){return x!==fn;});},
+      send:function(body){
+        if(!bridgeNorm)return origSend(body);
+        var id='x_'+(++reqSeq);
+        var rType=String(bridgeRespType||real.responseType||'').toLowerCase();
+        pendingFetch[id]=function(resp){
+          if(!resp||!resp.ok){
+            fakeState.status=(resp&&resp.status)||404;
+            fakeState.readyState=4;
+            fire('readystatechange',{});
+            fire('load',{});
+            return;
+          }
+          try{
+            var ct=resp.contentType||'application/octet-stream';
+            bridgeHeaders['content-type']=ct;
+            fakeState.status=resp.status||200;
+            if(rType==='arraybuffer'){
+              var bytes;
+              if(resp.base64){
+                var b=atob(resp.base64);
+                bytes=new Uint8Array(b.length);
+                for(var i=0;i<b.length;i++){bytes[i]=b.charCodeAt(i);}
+              }else{
+                bytes=new TextEncoder().encode(resp.text||'');
+              }
+              fakeState.response=bytes.buffer;
+            }else if(rType==='blob'){
+              if(resp.base64){
+                var bb=atob(resp.base64);
+                var ba=new Uint8Array(bb.length);
+                for(var j=0;j<bb.length;j++){ba[j]=bb.charCodeAt(j);}
+                fakeState.response=new Blob([ba],{type:ct});
+              }else{
+                fakeState.response=new Blob([resp.text||''],{type:ct});
+              }
+            }else if(rType==='json'){
+              var rawJson=resp.text||'';
+              fakeState.responseText=rawJson;
+              try{fakeState.response=JSON.parse(rawJson);}catch(_){fakeState.response=null;}
+            }else{
+              var txt=resp.text!==undefined?resp.text:'';
+              fakeState.responseText=txt;
+              fakeState.response=txt;
+            }
+            fakeState.readyState=4;
+            fire('readystatechange',{});
+            fire('load',{});
+          }catch(err){
+            fakeState.readyState=4;
+            fire('error',{error:err});
+          }
+        };
+        try{
+          window.parent&&window.parent.postMessage({type:'ky-preview-asset',reqId:id,buildId:BUILD_ID,path:bridgeNorm,as:'fetch'},'*');
+        }catch(err){delete pendingFetch[id];fire('error',{error:err});}
+      }
+    };
+    ['status','statusText','readyState','response','responseText','responseURL'].forEach(function(prop){
+      Object.defineProperty(wrap,prop,{get:function(){return bridgeNorm?fakeState[prop]:real[prop];}});
+    });
+    Object.defineProperty(wrap,'responseType',{get:function(){return bridgeNorm?bridgeRespType:real.responseType;},set:function(v){bridgeRespType=v;if(!bridgeNorm)try{real.responseType=v;}catch(_){}}});
+    ['onreadystatechange','onload','onerror','onprogress'].forEach(function(ev){
+      Object.defineProperty(wrap,ev,{get:function(){return bridgeNorm?fakeState[ev]:real[ev];},set:function(v){fakeState[ev]=v;if(!bridgeNorm)real[ev]=v;}});
+    });
+    return wrap;
+  };
+}
+
 if(typeof MutationObserver==='function'){
   var obs=new MutationObserver(function(muts){
     for(var i=0;i<muts.length;i++){
@@ -1737,9 +2304,10 @@ if(typeof MutationObserver==='function'){
   obs.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href','poster']});
 }
 
-function reportErr(msg,line){try{window.parent&&window.parent.postMessage({type:'ky-preview-error',buildId:BUILD_ID,message:String(msg||'Erreur JavaScript'),line:line||undefined},'*');}catch(_){}}
+function reportErr(msg,line){try{var m=String(msg||'Erreur JavaScript');if(/ResizeObserver loop|Script error\.?$/i.test(m))return;window.parent&&window.parent.postMessage({type:'ky-preview-error',buildId:BUILD_ID,message:m,line:line||undefined},'*');}catch(_){}}
 window.addEventListener('error',function(e){if(e&&e.message){reportErr(e.message,e.lineno);}});
 window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;reportErr(r&&r.message?r.message:String(r||'Promesse rejetée'));});
+window.addEventListener('webglcontextlost',function(){reportErr('Contexte WebGL perdu ou indisponible pour le rendu 3D.');},true);
 
 function makeMem(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};}
 try{window.localStorage.getItem('__ky_t');}catch(_){try{Object.defineProperty(window,'localStorage',{value:makeMem(),configurable:true});}catch(__){}}
@@ -1802,20 +2370,126 @@ try{
       }
     });
 
-    html = html.replace(/<script\b([^>]*)>\s*<\/script>/gi, (full, attrs: string) => {
+    const moduleKeys = new Map<string, string>();
+    const moduleSources = new Map<string, string>();
+    const moduleOrder: string[] = [];
+    let moduleSeq = 0;
+
+    const resolveRelativeJsModule = (fromRelPath: string, spec: string): { target: string; relPath: string } | null => {
+      const clean = spec.trim().split('#')[0].split('?')[0];
+      if (!clean || /^(?:https?:|data:|blob:|node:|__ky_m_)/i.test(clean) || clean.startsWith('//')) {
+        return null;
+      }
+      if (!clean.startsWith('./') && !clean.startsWith('../') && !clean.startsWith('/')) {
+        return null;
+      }
+      const fromDir = path.posix.dirname(fromRelPath);
+      const baseDir = fromDir === '.' ? '' : fromDir;
+      const candidate = clean.startsWith('/')
+        ? clean
+        : path.posix.normalize(baseDir ? `${baseDir}/${clean}` : clean);
+      return resolvePreviewAssetPath(outDir, build.id, candidate);
+    };
+
+    const collectModuleGraph = (resolved: { target: string; relPath: string }): string | null => {
+      const existing = moduleKeys.get(resolved.relPath);
+      if (existing) return existing;
+      if (moduleOrder.length >= 120) return null;
+      let raw: string;
+      try {
+        const ext = path.extname(resolved.target).toLowerCase();
+        if (ext !== '.js' && ext !== '.mjs' && ext !== '.cjs') return null;
+        raw = fs.readFileSync(resolved.target, 'utf8');
+      } catch {
+        return null;
+      }
+      const byteLen = Buffer.byteLength(raw, 'utf8');
+      if (usedBytes + byteLen > MAX_INLINE_TOTAL_BYTES) return null;
+      usedBytes += byteLen;
+
+      const key = `__ky_m_${moduleSeq++}`;
+      moduleKeys.set(resolved.relPath, key);
+      moduleOrder.push(resolved.relPath);
+
+      const rewriteSpec = (fullMatch: string, spec: string, replaceFn: (k: string) => string): string => {
+        const dep = resolveRelativeJsModule(resolved.relPath, spec);
+        if (!dep) return fullMatch;
+        const depKey = collectModuleGraph(dep);
+        if (!depKey) return fullMatch;
+        return replaceFn(depKey);
+      };
+
+      let rewritten = raw.replace(
+        /(\b(?:import|export)(?:\s*[\w$*{}\s,]+\s*from\s*|\s*))['"]([^'"]+)['"]/g,
+        (full, prefix: string, spec: string) =>
+          rewriteSpec(full, spec, (depKey) => `${prefix}"${depKey}"`),
+      );
+      rewritten = rewritten.replace(
+        /(\bimport\s*\(\s*)['"]([^'"]+)['"](\s*\))/g,
+        (full, pre: string, spec: string, post: string) =>
+          rewriteSpec(full, spec, (depKey) => `${pre}"${depKey}"${post}`),
+      );
+      // Rewrite Vite `new URL("./asset.glb", import.meta.url)` so data:-URI modules keep valid asset paths
+      rewritten = rewritten.replace(
+        /new\s+URL\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)(?:\.href)?/g,
+        (full, _q: string, spec: string) => {
+          const asset = resolveRelativeJsModule(resolved.relPath, spec);
+          if (!asset) return full;
+          const bridgedPath = `/previews/${build.id}/${asset.relPath}`;
+          return full.endsWith('.href')
+            ? JSON.stringify(bridgedPath)
+            : `({href:${JSON.stringify(bridgedPath)},toString:function(){return ${JSON.stringify(bridgedPath)};}})`;
+        },
+      );
+
+      moduleSources.set(key, rewritten);
+      return key;
+    };
+
+    html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (full, attrs: string, body: string) => {
       const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
-      if (!srcMatch) return full;
+      const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
+      if (!srcMatch) {
+        if (!isModule || !body.trim()) return full;
+        const inlineRewritten = body
+          .replace(
+            /(\b(?:import|export)(?:\s*[\w$*{}\s,]+\s*from\s*|\s*))['"]([^'"]+)['"]/g,
+            (m, prefix: string, spec: string) => {
+              const dep = resolvePreviewAssetPath(outDir, build.id, spec);
+              if (!dep) return m;
+              const depKey = collectModuleGraph(dep);
+              return depKey ? `${prefix}"${depKey}"` : m;
+            },
+          )
+          .replace(
+            /(\bimport\s*\(\s*)['"]([^'"]+)['"](\s*\))/g,
+            (m, pre: string, spec: string, post: string) => {
+              const dep = resolvePreviewAssetPath(outDir, build.id, spec);
+              if (!dep) return m;
+              const depKey = collectModuleGraph(dep);
+              return depKey ? `${pre}"${depKey}"${post}` : m;
+            },
+          );
+        return `<script${attrs}>${inlineRewritten}</script>`;
+      }
+      if (body.trim()) return full;
       const rawSrc = srcMatch[1] || srcMatch[2] || srcMatch[3] || '';
       const resolved = resolvePreviewAssetPath(outDir, build.id, rawSrc);
       if (!resolved) return full;
       try {
+        if (isModule) {
+          const entryKey = collectModuleGraph(resolved);
+          if (entryKey) {
+            inlinedScripts += 1;
+            return `<script type="module">import "${entryKey}";</script>`;
+          }
+        }
         const jsRaw = fs.readFileSync(resolved.target, 'utf8');
         const jsSafe = jsRaw.replace(/<\/(script)/gi, '<\\/$1');
         const byteLen = Buffer.byteLength(jsSafe, 'utf8');
         if (usedBytes + byteLen > MAX_INLINE_TOTAL_BYTES) return full;
         usedBytes += byteLen;
         inlinedScripts += 1;
-        const isModule = /\btype\s*=\s*["']module["']/i.test(attrs);
         return isModule
           ? `<script type="module">${jsSafe}</script>`
           : `<script>${jsSafe}</script>`;
@@ -1824,11 +2498,22 @@ try{
       }
     });
 
+    let importMapTag = '';
+    if (moduleSources.size > 0) {
+      const importsObj: Record<string, string> = {};
+      for (const [key, code] of moduleSources.entries()) {
+        importsObj[key] = `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`;
+      }
+      const safeJson = JSON.stringify({ imports: importsObj }).replace(/</g, '\\u003c');
+      importMapTag = `<script type="importmap">${safeJson}</script>`;
+    }
+
     const shim = buildInlineBridgeShim(build.id, topEntries);
+    const headInject = importMapTag ? `${shim}\n${importMapTag}\n` : `${shim}\n`;
     if (/<head[^>]*>/i.test(html)) {
-      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${shim}\n`);
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${headInject}`);
     } else {
-      html = `${shim}\n${html}`;
+      html = `${headInject}${html}`;
     }
 
     return {

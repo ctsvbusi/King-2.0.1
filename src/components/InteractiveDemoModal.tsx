@@ -235,6 +235,7 @@ export function InteractiveDemoModal({
   const [iframeKey, setIframeKey] = useState(0);
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview');
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [failedHostedKey, setFailedHostedKey] = useState<string | null>(null);
   const switcherRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
 
@@ -244,8 +245,11 @@ export function InteractiveDemoModal({
       : project?.demoUrl && /^\/previews\/[a-zA-Z0-9_-]+\/?/.test(project.demoUrl)
         ? project.demoUrl
         : null;
-  const fullHostedUrl = getAbsolutePreviewUrl(hostedPreviewUrl);
-  const importedFileId = hostedPreviewUrl ? '' : project?.importedFile?.id ?? '';
+  const hostedKey = project && hostedPreviewUrl ? `${project.id}:${hostedPreviewUrl}` : null;
+  const hostedUnavailable = Boolean(hostedKey && failedHostedKey === hostedKey);
+  const fullHostedUrl = !hostedUnavailable ? getAbsolutePreviewUrl(hostedPreviewUrl) : null;
+  const importedFileId =
+    hostedPreviewUrl && !hostedUnavailable ? '' : project?.importedFile?.id ?? '';
 
   useEffect(() => {
     setViewMode('preview');
@@ -253,12 +257,13 @@ export function InteractiveDemoModal({
     if (project) {
       setSelectedModelId(project.type === 'website' ? 'macbook-air-13' : 'galaxy-s24-ultra');
     }
-  }, [project?.id, project?.type, importedFileId, hostedPreviewUrl]);
+  }, [project?.id, project?.type, hostedPreviewUrl]);
 
   useEffect(() => {
     const handleMsg = (e: MessageEvent) => {
       const data = e.data as { type?: string; message?: string; line?: number } | null;
       if (data && data.type === 'ky-preview-error' && typeof data.message === 'string') {
+        if (/ResizeObserver loop|Script error\.?$/i.test(data.message)) return;
         const linePart = data.line ? ` (ligne ${data.line})` : '';
         setPreviewError(`${data.message}${linePart}`);
       }
@@ -268,7 +273,7 @@ export function InteractiveDemoModal({
   }, []);
 
   useEffect(() => {
-    if (!project || !importedFileId || hostedPreviewUrl) {
+    if (!project || !importedFileId || (hostedPreviewUrl && !hostedUnavailable)) {
       setLoadedPreview({ fileId: '', data: null, loading: false });
       return;
     }
@@ -288,7 +293,7 @@ export function InteractiveDemoModal({
     return () => {
       cancelled = true;
     };
-  }, [project, importedFileId, hostedPreviewUrl]);
+  }, [project, importedFileId, hostedPreviewUrl, hostedUnavailable]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -371,7 +376,7 @@ export function InteractiveDemoModal({
           'La compilation du projet a échoué. Ouvrez Modifier → Importer un projet pour consulter les journaux.',
       };
     }
-    if (hostedPreviewUrl && (!project.buildStatus || project.buildStatus === 'succeeded')) {
+    if (hostedPreviewUrl && !hostedUnavailable && (!project.buildStatus || project.buildStatus === 'succeeded')) {
       return {
         mode: 'hosted',
         src: hostedPreviewUrl,
@@ -413,10 +418,10 @@ export function InteractiveDemoModal({
     if (validDemoUrl) {
       return { mode: 'url', src: validDemoUrl, label: validDemoUrl };
     }
-    if (project.importedFile) {
+    if (project.importedFile || hostedUnavailable) {
       return {
         mode: 'missing_import',
-        fileName: project.importedFile.name,
+        fileName: project.importedFile?.name ?? project.title,
         fallbackCode: project.codeSnippet?.trim() ? project.codeSnippet : undefined,
         truncated: snippetTruncated,
       };
@@ -764,8 +769,14 @@ export function InteractiveDemoModal({
                   reloadKey={iframeKey}
                   className="w-full h-full flex-1 border-0 bg-white"
                   onRuntimeError={(message, line) => {
+                    if (/ResizeObserver loop|Script error\.?$/i.test(message)) return;
                     const linePart = line ? ` (ligne ${line})` : '';
                     setPreviewError(`${message}${linePart}`);
+                  }}
+                  onLoadError={({ status }) => {
+                    if (status === 404 && hostedKey) {
+                      setFailedHostedKey(hostedKey);
+                    }
                   }}
                 />
               )}
@@ -776,6 +787,7 @@ export function InteractiveDemoModal({
                   title={`Aperçu de ${activePreview.label}`}
                   srcDoc={activePreview.srcDoc}
                   sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+                  allow="fullscreen; xr-spatial-tracking; autoplay; gyroscope; accelerometer"
                   className="w-full h-full flex-1 border-0 bg-white"
                 />
               )}

@@ -11,7 +11,7 @@ import type {
   PublishStatus,
 } from '../types';
 
-export const MAX_ARCHIVE_MB = 30;
+export const MAX_ARCHIVE_MB = 60;
 export const MAX_ARCHIVE_BYTES = MAX_ARCHIVE_MB * 1024 * 1024;
 
 export type BuildErrorOrigin =
@@ -419,14 +419,130 @@ async function readApiResponse<T>(
   return parsed;
 }
 
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
+
 export async function uploadArchiveForBuild(
   file: File,
   options: {
     projectId?: string;
     projectTitle?: string;
     allowStaticWithoutPackageJson?: boolean;
+    onProgress?: (percent: number, sentBytes: number, totalBytes: number) => void;
   } = {},
 ): Promise<ServerBuildRecord> {
+  if (file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+    const totalChunks = Math.ceil(file.size / DEFAULT_CHUNK_SIZE_BYTES);
+    let initRes: Response;
+    try {
+      initRes = await fetch('/api/builds/upload/init', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          fileName: file.name,
+          totalSize: file.size,
+          totalChunks,
+          projectId: options.projectId,
+          projectTitle: options.projectTitle,
+          allowStaticWithoutPackageJson: options.allowStaticWithoutPackageJson,
+        }),
+      });
+    } catch (err) {
+      throw new BuildApiError(
+        `Connexion impossible au serveur KING lors de l’initialisation (${err instanceof Error ? err.message : 'erreur réseau'}).`,
+        0,
+        'network_error',
+        'client',
+      );
+    }
+
+    const session = await readApiResponse<{
+      uploadId: string;
+      chunkSize: number;
+      totalChunks: number;
+    }>(initRes, 'Impossible d’initialiser l’envoi de l’archive', 'invalid_archive');
+
+    const chunkSize = session.chunkSize > 0 ? session.chunkSize : DEFAULT_CHUNK_SIZE_BYTES;
+    const actualTotalChunks = Math.ceil(file.size / chunkSize);
+    let sentBytes = 0;
+
+    try {
+      for (let idx = 0; idx < actualTotalChunks; idx += 1) {
+        const start = idx * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const slice = file.slice(start, end);
+
+        let chunkUploaded = false;
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            const chunkRes = await fetch(
+              `/api/builds/upload/${encodeURIComponent(session.uploadId)}/chunk/${idx}`,
+              {
+                method: 'PUT',
+                credentials: 'same-origin',
+                headers: getApiAuthHeaders({ 'Content-Type': 'application/octet-stream' }),
+                body: slice,
+              },
+            );
+            if (!chunkRes.ok && chunkRes.status >= 500 && attempt === 0) {
+              continue;
+            }
+            await readApiResponse(
+              chunkRes,
+              `Erreur lors de l’envoi du segment ${idx + 1}/${actualTotalChunks}`,
+              'invalid_archive',
+            );
+            chunkUploaded = true;
+            break;
+          } catch (err) {
+            lastError = err;
+            if (err instanceof BuildApiError && err.status >= 400 && err.status < 500) {
+              throw err;
+            }
+            if (attempt === 0) continue;
+          }
+        }
+        if (!chunkUploaded) {
+          throw lastError ?? new BuildApiError(
+            `Échec de l’envoi du segment ${idx + 1}/${actualTotalChunks}.`,
+            0,
+            'network_error',
+            'client',
+          );
+        }
+
+        sentBytes = end;
+        options.onProgress?.(Math.min(99, Math.round((sentBytes / file.size) * 100)), sentBytes, file.size);
+      }
+
+      const completeRes = await fetch(
+        `/api/builds/upload/${encodeURIComponent(session.uploadId)}/complete`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: getApiAuthHeaders(),
+        },
+      );
+      const record = await readApiResponse<ServerBuildRecord>(
+        completeRes,
+        'Erreur lors de l’assemblage final de l’archive',
+        'invalid_archive',
+      );
+      options.onProgress?.(100, file.size, file.size);
+      return record;
+    } catch (err) {
+      // Best-effort server cleanup of partial upload session
+      void fetch(`/api/builds/upload/${encodeURIComponent(session.uploadId)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: getApiAuthHeaders(),
+      }).catch(() => {});
+      throw err;
+    }
+  }
+
   let res: Response;
   try {
     res = await fetch('/api/builds/upload', {

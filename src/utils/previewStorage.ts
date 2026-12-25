@@ -163,9 +163,10 @@ export async function deletePreview(fileId: string): Promise<void> {
 // Keeps sandbox strictly isolated (no allow-same-origin) while preventing common opaque-origin crashes
 // (localStorage, sessionStorage, history.pushState/replaceState, document.cookie, serviceWorker).
 const SANDBOX_SHIM = `<script>(function(){
-function reportErr(msg,line){try{window.parent&&window.parent.postMessage({type:'ky-preview-error',message:String(msg||'Erreur JavaScript'),line:line||undefined},'*');}catch(_){}}
+function reportErr(msg,line){try{var m=String(msg||'Erreur JavaScript');if(/ResizeObserver loop|Script error\.?$/i.test(m))return;window.parent&&window.parent.postMessage({type:'ky-preview-error',message:m,line:line||undefined},'*');}catch(_){}}
 window.addEventListener('error',function(e){if(e&&e.message){reportErr(e.message,e.lineno);}});
 window.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;reportErr(r&&r.message?r.message:String(r||'Promesse rejetée'));});
+window.addEventListener('webglcontextlost',function(){reportErr('Contexte WebGL perdu ou indisponible pour le rendu 3D.');},true);
 function makeMem(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};}
 try{window.localStorage.getItem('__ky_t');}catch(_){try{Object.defineProperty(window,'localStorage',{value:makeMem(),configurable:true});}catch(__){}}
 try{window.sessionStorage.getItem('__ky_t');}catch(_){try{Object.defineProperty(window,'sessionStorage',{value:makeMem(),configurable:true});}catch(__){}}
@@ -279,9 +280,33 @@ function getMimeTypeForPath(path: string): string {
     otf: 'font/otf',
     mp3: 'audio/mpeg',
     wav: 'audio/wav',
+    ogg: 'audio/ogg',
     mp4: 'video/mp4',
     webm: 'video/webm',
     wasm: 'application/wasm',
+    glb: 'model/gltf-binary',
+    gltf: 'model/gltf+json',
+    hdr: 'application/octet-stream',
+    exr: 'image/x-exr',
+    bin: 'application/octet-stream',
+    obj: 'text/plain',
+    mtl: 'text/plain',
+    fbx: 'application/octet-stream',
+    stl: 'model/stl',
+    dae: 'model/vnd.collada+xml',
+    ply: 'application/octet-stream',
+    usdz: 'model/vnd.usdz+zip',
+    ktx2: 'image/ktx2',
+    dds: 'image/vnd.ms-dds',
+    env: 'application/octet-stream',
+    drc: 'application/octet-stream',
+    basis: 'application/octet-stream',
+    glsl: 'text/plain',
+    vert: 'text/plain',
+    frag: 'text/plain',
+    wgsl: 'text/plain',
+    vs: 'text/plain',
+    fs: 'text/plain',
   };
   return map[ext] ?? 'application/octet-stream';
 }
@@ -344,7 +369,23 @@ function detectReactVersion(depsMap: Record<string, string> = {}): string {
   const cleaned = cleanVersionRange(raw);
   if (cleaned && cleaned.startsWith('18.')) return '18.3.1';
   if (cleaned && cleaned.startsWith('17.')) return '17.0.2';
+  // @react-three/fiber v8 requires React 18 (crashes with React 19 internals)
+  const r3fVer = cleanVersionRange(depsMap['@react-three/fiber']);
+  if (r3fVer && r3fVer.startsWith('8.')) return '18.3.1';
   return '19.0.0';
+}
+
+function isThreeEcosystemPackage(baseName: string): boolean {
+  return (
+    baseName.startsWith('@react-three/') ||
+    baseName.startsWith('@pmndrs/') ||
+    baseName.startsWith('three-') ||
+    baseName === 'postprocessing' ||
+    baseName === 'leva' ||
+    baseName === 'troika-three-text' ||
+    baseName === 'three-mesh-bvh' ||
+    baseName === 'three-stdlib'
+  );
 }
 
 function buildImportMapForPackages(
@@ -360,16 +401,39 @@ function buildImportMapForPackages(
     'react/jsx-dev-runtime': `https://esm.sh/react@${reactVer}/jsx-dev-runtime`,
   };
 
+  let usesThree = Boolean(depsMap.three || depsMap['@react-three/fiber'] || depsMap['@react-three/drei']);
+  for (const spec of packages) {
+    const baseName = getPackageBaseName(spec);
+    if (baseName === 'three' || isThreeEcosystemPackage(baseName)) {
+      usesThree = true;
+      break;
+    }
+  }
+
+  // Always pin a single Three.js singleton + addon subpath prefixes so lights, shadows, and R3F never split across 2 Three copies
+  if (usesThree) {
+    const threeVer = cleanVersionRange(depsMap.three) ?? '0.170.0';
+    imports.three = `https://esm.sh/three@${threeVer}`;
+    imports['three/'] = `https://esm.sh/three@${threeVer}/`;
+    imports['three/addons/'] = `https://esm.sh/three@${threeVer}/examples/jsm/`;
+  }
+
   for (const spec of packages) {
     if (imports[spec]) continue;
     if (spec === 'react' || spec === 'react-dom' || spec.startsWith('react/') || spec.startsWith('react-dom/')) {
+      continue;
+    }
+    if (spec === 'three' || spec.startsWith('three/')) {
       continue;
     }
     const baseName = getPackageBaseName(spec);
     const ver = cleanVersionRange(depsMap[baseName]);
     const suffix = spec.slice(baseName.length);
     const versionPart = ver ? `@${ver}` : '';
-    const externalParam = '?external=react,react-dom';
+    const externalParam =
+      usesThree && isThreeEcosystemPackage(baseName)
+        ? '?external=react,react-dom,three'
+        : '?external=react,react-dom';
     imports[spec] = `https://esm.sh/${baseName}${versionPart}${suffix}${externalParam}`;
   }
 
@@ -538,15 +602,22 @@ async function transpileWithBabel(code: string, filename: string): Promise<strin
   const Babel = await import('@babel/standalone');
   const isTs = /\.tsx?$/i.test(filename);
   const isJsx = /\.(tsx|jsx)$/i.test(filename);
+  const hasJsxSyntax =
+    isJsx ||
+    /<[A-Z][A-Za-z0-9]*[\s/>]/.test(code) ||
+    /<\/[a-z][a-z0-9-]*>/.test(code) ||
+    /<[a-z][a-z0-9-]*[^>]*\/>/.test(code);
+  const effectiveFilename =
+    isTs && hasJsxSyntax && !/\.tsx$/i.test(filename) ? `${filename}.tsx` : filename;
   const presets: Array<string | [string, Record<string, unknown>]> = [];
   if (isTs) {
-    presets.push(['typescript', { isTSX: isJsx, allExtensions: true }]);
+    presets.push('typescript');
   }
-  if (isJsx || /<[A-Za-z][A-Za-z0-9]*[\s/>]/.test(code)) {
+  if (hasJsxSyntax) {
     presets.push(['react', { runtime: 'automatic' }]);
   }
   const result = Babel.transform(code, {
-    filename,
+    filename: effectiveFilename,
     presets,
     sourceType: 'module',
     comments: false,
@@ -626,10 +697,15 @@ export async function buildSingleFilePreviewHtml(
   const fallbackName = findBestDefaultExportName(rawCode);
   const selfMounts = /\bcreateRoot\s*\(|\bReactDOM\.render\s*\(/.test(rawCode);
 
+  const looksLike3DModule =
+    /(?:\bWebGLRenderer\b|\bnew\s+THREE\.|@react-three\/|\bfrom\s+['"]three(?:\/[^'"]*)?['"]|\bgetContext\s*\(\s*['"]webgl)/i.test(
+      rawCode,
+    );
+
   const moduleDataUrl = toJsDataUrl(transpiled);
   let bootstrapCode: string;
 
-  if (selfMounts) {
+  if (selfMounts || (!looksLikeReact && (looksLike3DModule || hasExportOrImport))) {
     bootstrapCode = `import ${JSON.stringify(moduleDataUrl)};`;
   } else if (hasDefaultExport) {
     bootstrapCode = `import React from 'react';
@@ -659,7 +735,7 @@ if (rootEl && Component) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 ${tailwindTag}
 ${importMapTag}
-<style>html,body,#root{margin:0;padding:0;min-height:100vh;font-family:system-ui,-apple-system,sans-serif;background:#080a09;color:#f3f5f4;}</style>
+<style>html,body,#root{margin:0;padding:0;width:100%;min-height:100vh;height:100%;font-family:system-ui,-apple-system,sans-serif;background:#080a09;color:#f3f5f4;}canvas{display:block;}</style>
 </head>
 <body>
 <div id="root"></div>
@@ -668,7 +744,13 @@ ${importMapTag}
 </html>`;
 
   return {
-    modeLabel: looksLikeReact ? 'Composant React compilé' : 'Module exécuté',
+    modeLabel: looksLikeReact
+      ? looksLike3DModule
+        ? 'Scène 3D React compilée'
+        : 'Composant React compilé'
+      : looksLike3DModule
+        ? 'Scène 3D exécutée'
+        : 'Module exécuté',
     html,
   };
 }
@@ -999,10 +1081,25 @@ export async function buildZipPreviewHtml(file: File): Promise<ZipPreviewResult 
         return url;
       }
 
-      if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'ico', 'avif', 'mp3', 'wav', 'mp4', 'webm', 'woff', 'woff2', 'ttf'].includes(ext)) {
+      if (
+        [
+          'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'ico', 'avif',
+          'mp3', 'wav', 'ogg', 'mp4', 'webm',
+          'woff', 'woff2', 'ttf', 'otf',
+          'glb', 'gltf', 'hdr', 'exr', 'bin', 'fbx', 'stl', 'dae', 'ply',
+          'usdz', 'ktx2', 'dds', 'env', 'obj', 'mtl', 'wasm', 'drc', 'basis',
+        ].includes(ext)
+      ) {
         const base64 = await modObj.async('base64');
         inlinedAssetsCount += 1;
         const url = toJsDataUrl(`export default "data:${getMimeTypeForPath(modPath)};base64,${base64}";`);
+        moduleUrlCache.set(modPath, url);
+        return url;
+      }
+
+      if (['glsl', 'vert', 'frag', 'wgsl', 'vs', 'fs'].includes(ext)) {
+        const shaderText = await modObj.async('string');
+        const url = toJsDataUrl(`export default ${JSON.stringify(shaderText)};`);
         moduleUrlCache.set(modPath, url);
         return url;
       }
@@ -1148,13 +1245,35 @@ export async function buildZipPreviewHtml(file: File): Promise<ZipPreviewResult 
     html = html.replace(m[0], () => `<style data-inlined="${cssObj.name}">${cleanTailwindDirectives(inlinedCss)}</style>`);
   }
 
-  // Inline <script src="...">...</script>
+  // Inline <script src="...">...</script> and rewrite local imports in inline <script type="module">
   const scriptTags = Array.from(
     html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi),
   );
   for (const m of scriptTags) {
     const attrs = m[1];
+    const body = m[2];
     const srcMatch = attrs.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+    const isInlineModule = !srcMatch && /\btype\s*=\s*["']module["']/i.test(attrs);
+    if (isInlineModule && body.trim()) {
+      const specs = extractModuleSpecifiers(body);
+      const replacements = new Map<string, string>();
+      for (const spec of specs) {
+        const aliasMatched = resolveAliasSpec(spec, aliases).length > 0;
+        if (isRelativeModuleSpec(spec) || aliasMatched) {
+          const child = findZipModule(zip, projectRoot, baseDir, spec, aliases);
+          if (child) {
+            replacements.set(spec, await bundleModuleToDataUrl(child.path, child.obj));
+          }
+        } else if (isBareNpmPackage(spec)) {
+          collectedNpmPackages.add(spec);
+        }
+      }
+      if (replacements.size > 0) {
+        const rewritten = rewriteJsSpecifiers(body, replacements);
+        html = html.replace(m[0], () => `<script${attrs}>${rewritten}</script>`);
+      }
+      continue;
+    }
     if (!srcMatch) continue;
     const src = srcMatch[1];
     if (/^(https?:|data:|blob:|\/\/)/i.test(src)) continue;
@@ -1181,9 +1300,9 @@ export async function buildZipPreviewHtml(file: File): Promise<ZipPreviewResult 
     }
   }
 
-  // Inline <img src="...">, <source src="...">, <video poster="...">, <link rel="icon" href="...">
+  // Inline <img src="...">, <source src="...">, <video poster="...">, <model-viewer src="...">, <a-asset-item src="...">
   const srcAttrMatches = Array.from(
-    html.matchAll(/(<(?:img|source|video|audio)\b[^>]*\b(?:src|poster)=)(["'])([^"']+)\2/gi),
+    html.matchAll(/(<(?:img|source|video|audio|model-viewer|a-asset-item)\b[^>]*\b(?:src|poster)=)(["'])([^"']+)\2/gi),
   );
   for (const m of srcAttrMatches) {
     const dataUrl = await getAssetDataUrl(m[3], baseDir);
@@ -1221,7 +1340,8 @@ export async function buildZipPreviewHtml(file: File): Promise<ZipPreviewResult 
   if (transpiledSource && detectNeedsTailwind(allCss, allCode)) {
     extraHeadParts.push(`<script src="https://cdn.tailwindcss.com"></script>`);
   }
-  if (collectedNpmPackages.size > 0) {
+  const htmlHasImportMap = /<script\b[^>]*type\s*=\s*["']importmap["']/i.test(html);
+  if (collectedNpmPackages.size > 0 && (transpiledSource || !htmlHasImportMap)) {
     extraHeadParts.push(buildImportMapForPackages(collectedNpmPackages, depsMap));
   }
   for (const cssBlock of moduleCssBlocks) {

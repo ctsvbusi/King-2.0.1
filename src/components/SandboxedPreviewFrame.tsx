@@ -8,9 +8,10 @@ interface SandboxedPreviewFrameProps {
   reloadKey?: number;
   className?: string;
   onRuntimeError?: (message: string, line?: number) => void;
+  onLoadError?: (info: { status?: number; message: string }) => void;
 }
 
-const MAX_BRIDGED_ASSET_BYTES = 10 * 1024 * 1024;
+const MAX_BRIDGED_ASSET_BYTES = 50 * 1024 * 1024;
 const MAX_CACHED_INLINE_BUNDLES = 12;
 const assetDataUrlCache = new Map<string, string>();
 const inlineHtmlCache = new Map<string, string>();
@@ -54,11 +55,13 @@ export function SandboxedPreviewFrame({
   reloadKey = 0,
   className = 'w-full h-full border-0 bg-white',
   onRuntimeError,
+  onLoadError,
 }: SandboxedPreviewFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadStatus, setLoadStatus] = useState<number | null>(null);
   const [localReload, setLocalReload] = useState(0);
 
   const buildId = extractBuildIdFromPreviewUrl(previewUrl);
@@ -73,10 +76,17 @@ export function SandboxedPreviewFrame({
     }
 
     const forceFresh = reloadKey > 0 || localReload > 0;
+    if (forceFresh) {
+      inlineHtmlCache.delete(buildId);
+      for (const k of Array.from(assetDataUrlCache.keys())) {
+        if (k.startsWith(`${buildId}:`)) assetDataUrlCache.delete(k);
+      }
+    }
     const cachedHtml = !forceFresh ? inlineHtmlCache.get(buildId) : undefined;
     if (cachedHtml) {
       setSrcDoc(cachedHtml);
       setLoadError(null);
+      setLoadStatus(null);
       setLoading(false);
       return;
     }
@@ -84,6 +94,7 @@ export function SandboxedPreviewFrame({
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
+    setLoadStatus(null);
     setSrcDoc(null);
 
     fetch(`/api/previews/${encodeURIComponent(buildId)}/inline`, {
@@ -99,7 +110,10 @@ export function SandboxedPreviewFrame({
           json = null;
         }
         if (!res.ok || !json?.html) {
-          throw new Error(json?.error || `Impossible de charger l’aperçu (HTTP ${res.status}).`);
+          const errMsg = json?.error || `Impossible de charger l’aperçu (HTTP ${res.status}).`;
+          const err = new Error(errMsg) as Error & { status?: number };
+          err.status = res.status;
+          throw err;
         }
         if (inlineHtmlCache.size >= MAX_CACHED_INLINE_BUNDLES) {
           const oldestKey = inlineHtmlCache.keys().next().value;
@@ -112,9 +126,15 @@ export function SandboxedPreviewFrame({
       })
       .catch((err) => {
         if (!cancelled) {
-          setLoadError(
-            err instanceof Error ? err.message : 'Erreur lors du chargement de la preview.',
-          );
+          const status =
+            err && typeof err === 'object' && 'status' in err
+              ? Number((err as { status?: number }).status)
+              : undefined;
+          const message =
+            err instanceof Error ? err.message : 'Erreur lors du chargement de la preview.';
+          setLoadStatus(Number.isFinite(status) ? status! : null);
+          setLoadError(message);
+          onLoadError?.({ status: Number.isFinite(status) ? status : undefined, message });
         }
       })
       .finally(() => {
@@ -261,15 +281,17 @@ export function SandboxedPreviewFrame({
             <RotateCw className="w-3.5 h-3.5" />
             Réessayer
           </button>
-          <a
-            href={absoluteUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-xs font-semibold"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            Ouvrir dans un onglet
-          </a>
+          {loadStatus !== 404 && (
+            <a
+              href={absoluteUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-xs font-semibold"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              Ouvrir dans un onglet
+            </a>
+          )}
         </div>
       </div>
     );
@@ -282,6 +304,7 @@ export function SandboxedPreviewFrame({
       title={title}
       srcDoc={srcDoc}
       sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+      allow="fullscreen; xr-spatial-tracking; autoplay; gyroscope; accelerometer"
       className={className}
     />
   );

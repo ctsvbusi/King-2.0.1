@@ -1048,6 +1048,12 @@ function ProjectEditorModal({
         projectId: projectServerId ?? initial?.id,
         projectTitle: title.trim() || file.name.replace(/\.zip$/i, ''),
         allowStaticWithoutPackageJson,
+        onProgress: (percent, sentBytes, totalBytes) => {
+          setImportFeedback({
+            kind: 'success',
+            text: `Envoi de « ${file.name} » : ${percent} % (${formatBytes(sentBytes)} / ${formatBytes(totalBytes)})…`,
+          });
+        },
       });
       setProjectServerId(started.projectId);
       setServerBuild(started);
@@ -1204,7 +1210,7 @@ function ProjectEditorModal({
       const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext);
       const isPdf = ext === 'pdf';
       const isJson = ext === 'json';
-      const isCode = ['ts', 'tsx', 'js', 'jsx', 'css'].includes(ext);
+      const isCode = ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'css'].includes(ext);
       const isText = ['txt', 'md'].includes(ext);
 
       if (isHtml) {
@@ -1222,6 +1228,7 @@ function ProjectEditorModal({
           sourceCode: content,
           updatedAt: Date.now(),
         });
+        setHasDemo(true);
         setImportedFile({ id: fileId, name: file.name, size: file.size, type: 'text/html', previewKind: 'html' });
         setCodeSnippet(content.slice(0, 12000));
         setImportFeedback({
@@ -1407,10 +1414,12 @@ function ProjectEditorModal({
         const content = await readAsText(file);
         setCodeSnippet(content.slice(0, 12000));
         let built: { html: string; modeLabel: string } | null = null;
+        let compileError: string | null = null;
         try {
           built = await buildSingleFilePreviewHtml(content, file.name);
-        } catch {
+        } catch (err) {
           built = null;
+          compileError = err instanceof Error ? err.message : 'Erreur de compilation';
         }
         if (built) {
           const saved = await savePreview({
@@ -1422,6 +1431,7 @@ function ProjectEditorModal({
             sourceCode: content,
             updatedAt: Date.now(),
           });
+          setHasDemo(true);
           setImportedFile({ id: fileId, name: file.name, size: file.size, type: mimeType, previewKind: 'html' });
           setImportFeedback({
             kind: saved ? 'success' : 'error',
@@ -1441,8 +1451,10 @@ function ProjectEditorModal({
           });
           setImportedFile({ id: fileId, name: file.name, size: file.size, type: mimeType, previewKind: 'text' });
           setImportFeedback({
-            kind: 'success',
-            text: `Fichier « ${file.name} » importé. Son contenu sera affiché dans la preview.`,
+            kind: compileError ? 'error' : 'success',
+            text: compileError
+              ? `Fichier « ${file.name} » importé en mode code (preview interactive impossible : ${compileError}).`
+              : `Fichier « ${file.name} » importé. Son contenu sera affiché dans la preview.`,
           });
         }
         return;
@@ -2436,7 +2448,7 @@ function ProjectEditorModal({
               <input
                 ref={importInputRef}
                 type="file"
-                accept=".json,.zip,.html,.htm,.js,.jsx,.ts,.tsx,.css,.svg,.md,.txt,.pdf,.png,.jpg,.jpeg,.webp"
+                accept=".json,.zip,.html,.htm,.js,.jsx,.mjs,.cjs,.ts,.tsx,.css,.svg,.md,.txt,.pdf,.png,.jpg,.jpeg,.webp"
                 onChange={handleImportInput}
                 className="hidden"
               />
