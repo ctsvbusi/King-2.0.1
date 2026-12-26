@@ -45,7 +45,13 @@ CREATE POLICY klipora_storage_read_own_or_admin ON storage.objects
     bucket_id = 'klipora-private-files'
     AND (
       public.klipora_is_admin()
-      OR (storage.foldername(name))[1] = public.klipora_current_profile_id()::text
+      OR (
+        public.klipora_current_profile_id() IS NOT NULL
+        AND (storage.foldername(name))[1] = public.klipora_current_profile_id()::text
+        AND name NOT LIKE '%..%'
+        AND name NOT LIKE '/%'
+        AND name NOT LIKE '%\%'
+      )
     )
   );
 
@@ -54,7 +60,13 @@ CREATE POLICY klipora_storage_insert_own ON storage.objects
   FOR INSERT TO authenticated
   WITH CHECK (
     bucket_id = 'klipora-private-files'
+    AND public.klipora_current_profile_id() IS NOT NULL
     AND (storage.foldername(name))[1] = public.klipora_current_profile_id()::text
+    AND coalesce((storage.foldername(name))[2], '') <> ''
+    AND name NOT LIKE '%..%'
+    AND name NOT LIKE '/%'
+    AND name NOT LIKE '%\%'
+    AND name NOT LIKE '%//%'
   );
 
 DROP POLICY IF EXISTS klipora_storage_delete_own_or_admin ON storage.objects;
@@ -64,10 +76,17 @@ CREATE POLICY klipora_storage_delete_own_or_admin ON storage.objects
     bucket_id = 'klipora-private-files'
     AND (
       public.klipora_is_admin()
-      OR (storage.foldername(name))[1] = public.klipora_current_profile_id()::text
+      OR (
+        public.klipora_current_profile_id() IS NOT NULL
+        AND (storage.foldername(name))[1] = public.klipora_current_profile_id()::text
+        AND name NOT LIKE '%..%'
+        AND name NOT LIKE '/%'
+        AND name NOT LIKE '%\%'
+      )
     )
   );
 
+-- Aucune policy UPDATE sur storage.objects pour authenticated (anti-écrasement).
 -- Les buckets `klipora-project-archives` et `klipora-builds` n'ont aucune
 -- policy directe pour `anon` ni `authenticated` : accès EXCLUSIVEMENT via
 -- le backend Express authentifié (service_role côté serveur uniquement).

@@ -1,28 +1,36 @@
-# Guide de migration — Firebase Authentication → Supabase Auth
+# Guide de migration — Authentification Supabase & Base PostgreSQL
 **Projet : King Yvan Digital Experience (DJASSA)**  
-**Rôles autorisés uniquement :** `client` et `admin` *(aucun rôle vendeur)*.
+**Rôles autorisés uniquement :** `client` et `admin` *(aucun rôle vendeur n’existe dans le code)*.
 
 ---
 
-## 1. Architecture cible
+## 1. Architecture actuelle
 
-- **Frontend (`React + TypeScript + Vite`)** : utilise `@supabase/supabase-js` (`src/utils/supabaseClient.ts`) en mode **PKCE** avec stockage temporaire `sessionStorage` (effacé à la fermeture de l’onglet).
-- **Backend (`Node.js + Express`)** : vérifie chaque jeton Supabase côté serveur via `supabase.auth.getUser(accessToken)` (`server/supabaseAuthVerifier.ts`), contrôle la vérification e-mail (`email_confirmed_at`), rattache ou crée le profil avec le rôle verrouillé (`client` par défaut), et émet un cookie de session durci `HttpOnly; Secure; SameSite=None; Partitioned`.
-- **Base de données (`Supabase PostgreSQL`)** : RLS activé sur toutes les tables, helpers `klipora_current_profile_id()` et `klipora_is_admin()` basés sur `auth.uid()` (`supabase/migrations/004_supabase_auth_migration.sql`).
-- **Firebase Authentication** : désactivé de tout flux d’exécution. Les jetons Firebase ne sont plus acceptés (`POST /api/auth/firebase` retiré). Le fichier `firebase-applet-config.json` et la colonne historique `profiles.firebase_uid` sont conservés temporairement pour l’inventaire et la réconciliation des anciens comptes.
+- **Frontend (`React + TypeScript + Vite`)** : utilise `@supabase/supabase-js` (`src/utils/supabaseClient.ts`) en mode **PKCE** avec stockage temporaire `sessionStorage` (ou `localStorage` selon « Se souvenir de moi »).
+- **Backend (`Node.js + Express` / Vercel serverless `api/index.ts`)** :
+  - Vérifie chaque jeton Supabase côté serveur via `supabase.auth.getUser(accessToken)` (`server/supabaseAuthVerifier.ts`).
+  - Lit le rôle administrateur depuis `auth.users.raw_app_meta_data.role` (`user.app_metadata.role` uniquement, **jamais** `user_metadata`) ET/OU la table `public.profiles` (`role`, `status`).
+  - Bloque strictement les comptes `suspended` ou `banned` et protège toutes les routes `/api/admin/*`.
+  - Émet un cookie de session durci `HttpOnly; Secure; SameSite=None; Partitioned`.
+- **Base de données (`Supabase PostgreSQL`)** :
+  - 15 tables `public` avec RLS activée partout et privilèges par colonne.
+  - Liaison principale par `profiles.supabase_uid` → `auth.users(id)`.
+  - La colonne `profiles.firebase_uid` est **optionnelle (`NULL` autorisé)** et conservée uniquement pour la réconciliation historique.
+  - `klipora_is_admin()` autorise un profil **actif** (`status = 'active'`) ayant `profiles.role = 'admin'` **ou** `auth.jwt() -> 'app_metadata' ->> 'role' = 'admin'`.
+- **Firebase Authentication** : retiré de tout flux d’exécution (`POST /api/auth/firebase` retourne `404`).
 
 ---
 
-## 2. Variables d’environnement requises
+## 2. Variables d’environnement requises (Vercel & local)
 
-À renseigner dans vos paramètres de déploiement / `.env` local (ne jamais commiter de secrets) :
+À renseigner dans **Vercel → Project Settings → Environment Variables** (ne jamais commiter de secrets dans GitHub) :
 
 ```env
 # Frontend (publiques, préfixées VITE_)
 VITE_SUPABASE_URL=https://VOTRE_PROJET.supabase.co
 VITE_SUPABASE_ANON_KEY=VOTRE_CLE_PUBLIQUE_ANON
 
-# Backend serveur (Express)
+# Backend serveur (Express / Vercel api/index.ts)
 SUPABASE_URL=https://VOTRE_PROJET.supabase.co
 SUPABASE_ANON_KEY=VOTRE_CLE_PUBLIQUE_ANON
 # STRICTEMENT SERVEUR — ne jamais préfixer par VITE_ ni exposer au navigateur
@@ -30,93 +38,81 @@ SUPABASE_SERVICE_ROLE_KEY=VOTRE_CLE_SERVICE_ROLE
 SUPABASE_STORAGE_BUCKET=klipora-private-files
 
 # Sécurité serveur production
+APP_URL=https://VOTRE_DOMAINE_VERCEL
 ALLOW_DEMO_AUTH=false
 TRUST_PROXY=1
 SESSION_SECRET=<chaine-aleatoire-min-24-caracteres>
-ADMIN_PASSWORD=<mot-de-passe-admin-fort>
 ```
 
 ---
 
-## 3. Migrations SQL à appliquer dans Supabase
+## 3. Ordre exact d’exécution SQL dans Supabase
 
-Exécuter dans **Supabase Dashboard → SQL Editor** dans l’ordre exact :
+### Option A — Recommandée pour une base `public` vide (tout-en-un)
 
-1. `supabase/migrations/001_klipora_security_schema.sql`
-2. `supabase/migrations/002_storage_buckets_policies.sql`
-3. `supabase/migrations/003_djassa_security_hardening.sql`
-4. `supabase/migrations/004_supabase_auth_migration.sql`
+Ouvrir **Supabase Dashboard → SQL Editor → New query**, coller **intégralement** et exécuter :
 
-La migration `004` :
-- conserve toutes les lignes et relations existantes ;
-- rend `profiles.firebase_uid` optionnel (`NULL` autorisé, unicité préservée) ;
-- ajoute `profiles.supabase_uid` (`uuid UNIQUE REFERENCES auth.users(id)`) ;
-- ajoute le trigger `trg_profiles_prevent_escalation` interdisant à tout client de modifier `role`, `status`, `supabase_uid`, `firebase_uid` ou `email_verified` ;
-- ajoute le trigger `on_auth_user_created_djassa` qui relie automatiquement par e-mail vérifié (sans doublon ni élévation de rôle) ou crée un profil strictement `'client'`.
+- `supabase/DJASSA_COMPLETE_SETUP.sql`
+
+Ce script est idempotent et non destructif : il crée les 15 tables `public`, les 3 buckets Storage privés, les triggers sécurisés, toutes les politiques RLS et synchronise le compte administrateur `kingyvan687@gmail.com` **sans modifier son mot de passe**.
+
+### Option B — Exécution incrémentale des migrations (ordre strict)
+
+Si vous exécutez les fichiers de `supabase/migrations/` un par un dans **Supabase SQL Editor** :
+
+1. `supabase/migrations/001_klipora_security_schema.sql` *(crée les 13 tables métier/sécurité avec `supabase_uid` et le schéma `user_sessions`/`blocked_entities` aligné sur `server/supabaseClient.ts`)*
+2. `supabase/migrations/002_storage_buckets_policies.sql` *(crée les 3 buckets privés et les politiques `storage.objects` durcies)*
+3. `supabase/migrations/003_djassa_security_hardening.sql` *(crée `rate_limit_buckets`, la RPC `djassa_check_rate_limit` et confirme `auth_provider` `'supabase'`)*
+4. `supabase/migrations/004_supabase_auth_migration.sql` *(installe le trigger `SECURITY INVOKER` anti-élévation, le trigger `auth.users -> public.profiles` sans auto-liaison admin par e-mail, les droits par colonne et `klipora_is_admin()` aligné avec `app_metadata.role`)*
+5. `supabase/migrations/005_otp_guards_and_hardening.sql` *(crée `otp_rate_limits` et `cleanup_expired_otp_rate_limits()` pour `service_role` seul)*
+6. `supabase/migrations/006_configure_admin_kingyvan.sql` *(synchronise `kingyvan687@gmail.com` en `role = 'admin'`, `status = 'active'` sans modifier son mot de passe et sans écraser de profil tiers)*
+
+> **Cause de l’erreur `ERROR: 42P01: relation "public.profiles" does not exist` :** les fichiers `004` et `006` modifient `public.profiles` mais ne la créent pas. Il faut exécuter d’abord `DJASSA_COMPLETE_SETUP.sql` (Option A) ou les migrations `001` → `005` avant `006` (Option B).
 
 ---
 
-## 4. Configuration de Supabase Auth (Dashboard)
+## 4. Configuration Supabase Auth (Dashboard)
 
 Dans **Authentication → Providers → Email** :
 - Activer **Enable Email provider**.
-- Activer **Confirm email** (**obligatoire** : aucune session utilisable avant confirmation).
-- Désactiver toute auto-confirmation.
+- Activer **Confirm email**.
+- Voir `supabase/OTP_AUTH_CONFIG.md` pour l’expiration OTP (`300` s) et le SMTP.
 
 Dans **Authentication → URL Configuration** :
-- **Site URL** : `https://VOTRE_DOMAINE_PRODUCTION`
-- **Redirect URLs** (ajouter toutes les URL autorisées) :
-  - `http://localhost:3000/`
-  - `https://ais-dev-t7tdnckhxafmklttsfgsof-615834207424.europe-west2.run.app/`
-  - `https://ais-pre-t7tdnckhxafmklttsfgsof-615834207424.europe-west2.run.app/`
-  - `https://VOTRE_DOMAINE_PRODUCTION/`
-
-Dans **Authentication → Rate Limits** :
-- Conserver / renforcer les limites d’envoi d’e-mails et de tentatives de connexion.
+- **Site URL** : votre URL de production Vercel (`https://...`).
+- **Redirect URLs** :
+  - `http://localhost:3000/**`
+  - `https://VOTRE_DOMAINE_VERCEL/**`
 
 ---
 
-## 5. Configuration Google OAuth (Google Cloud Console + Supabase)
+## 5. Vérification du compte administrateur (`kingyvan687@gmail.com`)
 
-1. Dans **Google Cloud Console → APIs & Services → Credentials** :
-   - Créer un **OAuth 2.0 Client ID** de type *Web application*.
-   - **Authorized JavaScript origins** :
-     - `https://VOTRE_PROJET.supabase.co`
-     - `https://VOTRE_DOMAINE_PRODUCTION`
-   - **Authorized redirect URIs** :
-     - `https://VOTRE_PROJET.supabase.co/auth/v1/callback` *(exactement cette URL copiée depuis Supabase Dashboard → Authentication → Providers → Google)*.
-2. Dans **Supabase Dashboard → Authentication → Providers → Google** :
-   - Activer **Google**.
-   - Coller le **Client ID** et le **Client Secret** Google.
-   - Vérifier que **Skip nonce check** reste désactivé (mode sécurisé par défaut).
-3. Écran de consentement OAuth : configurer le nom **DJASSA / King Yvan Digital Experience**, les domaines autorisés et les e-mails de contact.
+1. Ne créez **pas** de deuxième compte et ne modifiez **pas** le mot de passe.
+2. Vérifiez dans **Supabase SQL Editor** :
+
+```sql
+SELECT
+  u.id AS auth_user_id,
+  u.email AS auth_email,
+  u.email_confirmed_at IS NOT NULL AS email_confirme,
+  u.banned_until,
+  u.raw_app_meta_data ->> 'role' AS auth_app_role,
+  p.id AS profile_id,
+  p.supabase_uid,
+  p.role AS profile_role,
+  p.status AS profile_status
+FROM auth.users u
+LEFT JOIN public.profiles p ON p.supabase_uid = u.id
+WHERE lower(u.email) = 'kingyvan687@gmail.com';
+```
+
+Résultat attendu : `email_confirme = true`, `banned_until IS NULL`, `auth_app_role = 'admin'`, `profile_role = 'admin'`, `profile_status = 'active'`, `supabase_uid = auth_user_id`.
 
 ---
 
-## 6. Stratégie de migration des anciens comptes Firebase (sans perte de données)
+## 6. Note sur les anciens comptes Firebase (optionnel)
 
-**Ne supprimez jamais Firebase Authentication avant validation complète de toutes les étapes ci-dessous.**
-
-1. **Inventaire** :
-   - Exécuter localement : `npx tsx scripts/audit-firebase-migration.ts`
-   - Exporter la liste des utilisateurs Firebase (sans mots de passe en clair) :
-     `firebase auth:export firebase-users-backup.json --project gen-lang-client-0349858569`
-   - Sauvegarder la base Supabase (`pg_dump` / export JSON sécurisé hors dépôt Git).
-2. **Correspondance des profils** :
-   - Pour chaque utilisateur Firebase, vérifier la ligne correspondante dans `public.profiles` via `firebase_uid` ou `lower(email)`.
-   - Vérifier séparément les comptes **Google**, les comptes **e-mail/mot de passe** et les comptes **administrateur** (`role = 'admin'`).
-3. **Comptes Google** :
-   - Aucun mot de passe à transférer. Dès leur première connexion Google via Supabase OAuth, le trigger `djassa_handle_new_auth_user` + `POST /api/auth/supabase` rattache automatiquement `supabase_uid` au profil existant **sans créer de doublon** et en **conservant le rôle serveur exact**.
-4. **Comptes e-mail / mot de passe** :
-   - Les hashes de mots de passe Firebase (`scrypt` spécifique Google) **ne sont pas transférés en clair** ni importés aveuglément.
-   - Procédure recommandée et sûre :
-     1. Pré-créer les utilisateurs dans Supabase Auth via l’API Admin serveur (`email_confirm: true` uniquement pour ceux dont `emailVerified === true` dans Firebase) ou via invitation `inviteUserByEmail`.
-     2. Inviter chaque utilisateur à utiliser le lien de **réinitialisation de mot de passe** (`resetPasswordForEmail`) pour définir un nouveau mot de passe fort.
-     3. Une fois le lien validé, `supabase_uid` se rattache automatiquement à son profil existant (`legacy_migration_status = 'migrated'`).
-5. **Comptes administrateur** :
-   - Ne **jamais** promouvoir un compte en `admin` via le navigateur ou `user_metadata`.
-   - Vérifier manuellement ou via requête SQL `service_role` :
-     `UPDATE public.profiles SET role = 'admin' WHERE lower(email) = 'EMAIL_ADMIN_VERIFIE';`
-6. **Décommissionnement final de Firebase Auth** *(uniquement après validation)* :
-   - Vérifier que tous les utilisateurs actifs ont `legacy_migration_status = 'migrated'` ou un `supabase_uid` valide.
-   - Désactiver les méthodes de connexion dans la console Firebase Auth, puis seulement retirer le paquet `firebase` et archiver `firebase-applet-config.json`.
+- Aucune donnée Firebase n’est requise pour les nouveaux comptes Supabase Auth.
+- Si d’anciens profils ont un `firebase_uid` et `supabase_uid IS NULL`, leur rattachement automatique par e-mail vérifié ne s’applique **qu’aux comptes `role = 'client'` actifs**.
+- Un compte `role = 'admin'` ne peut **jamais** être rattaché automatiquement par simple e-mail : sa liaison doit être faite manuellement par UID dans SQL Editor.

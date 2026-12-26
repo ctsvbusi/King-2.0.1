@@ -10,6 +10,7 @@ import {
   MessageCircle,
   Settings,
   ShieldCheck,
+  User,
   Users,
   X,
 } from 'lucide-react';
@@ -164,8 +165,19 @@ export function AdminLayout({
         })}
       </nav>
 
-      {/* Bottom Logout Button */}
-      <div className="p-3.5 shrink-0 border-t border-white/[0.06]">
+      {/* Bottom Profile / Client Space Switch + Logout Buttons */}
+      <div className="p-3.5 shrink-0 border-t border-white/[0.06] space-y-2">
+        <button
+          type="button"
+          onClick={() => {
+            setDrawerOpen(false);
+            onBackToClient();
+          }}
+          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#102418] border border-[#20D65A]/35 hover:bg-[#14301F] hover:border-[#20D65A]/70 text-[13px] font-semibold text-[#7EF0A2] hover:text-white transition-colors"
+        >
+          <User className="w-4 h-4 shrink-0 text-[#22E564]" />
+          <span>Profil · Espace client</span>
+        </button>
         <button
           type="button"
           onClick={onLogout}
@@ -223,9 +235,11 @@ export function AdminLayout({
             <button
               type="button"
               onClick={onBackToClient}
-              className="hidden sm:inline-flex items-center px-3.5 py-2 rounded-xl bg-[#141816] border border-[#26302B] text-xs font-medium text-white hover:border-[#20D65A] transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-xl bg-[#141816] border border-[#26302B] text-xs font-medium text-white hover:border-[#20D65A] transition-colors whitespace-nowrap"
             >
-              Voir l’espace client
+              <User className="w-3.5 h-3.5 text-[#22E564] shrink-0" />
+              <span className="sm:hidden">Profil</span>
+              <span className="hidden sm:inline">Voir l’espace client</span>
             </button>
           </div>
         </header>

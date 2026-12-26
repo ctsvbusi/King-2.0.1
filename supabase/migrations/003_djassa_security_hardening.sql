@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS public.user_sessions (
   user_ref text NOT NULL,
   role text NOT NULL CHECK (role IN ('client', 'admin')),
   token_hash text NOT NULL UNIQUE CHECK (length(token_hash) = 64),
-  auth_provider text NOT NULL CHECK (auth_provider IN ('local', 'firebase')),
+  auth_provider text NOT NULL CHECK (auth_provider IN ('local', 'supabase', 'firebase')),
   ip_masked text,
   user_agent_summary text,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -18,12 +18,27 @@ CREATE TABLE IF NOT EXISTS public.user_sessions (
   revoked_at timestamptz
 );
 
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'user_sessions' AND column_name = 'auth_provider'
+  ) THEN
+    ALTER TABLE public.user_sessions DROP CONSTRAINT IF EXISTS user_sessions_auth_provider_check;
+    ALTER TABLE public.user_sessions
+      ADD CONSTRAINT user_sessions_auth_provider_check
+      CHECK (auth_provider IN ('local', 'supabase', 'firebase'));
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user_ref
   ON public.user_sessions (user_ref);
 CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at
   ON public.user_sessions (expires_at);
 
 ALTER TABLE public.user_sessions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.user_sessions FROM anon, authenticated;
+GRANT ALL ON public.user_sessions TO service_role;
 -- Refus par défaut : aucune politique anon/authenticated (accès strictement via backend service_role).
 
 -- 2. Entités bloquées / suspendues (comptes, sessions, IP temporaires)
@@ -43,6 +58,8 @@ CREATE INDEX IF NOT EXISTS idx_blocked_entities_lookup
   ON public.blocked_entities (entity_type, target, status);
 
 ALTER TABLE public.blocked_entities ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.blocked_entities FROM anon, authenticated;
+GRANT ALL ON public.blocked_entities TO service_role;
 -- Refus par défaut : aucune politique anon/authenticated (accès strictement via backend service_role).
 
 -- 3. Compteurs partagés de limitation de débit (multi-instances)
@@ -57,6 +74,8 @@ CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_updated_at
   ON public.rate_limit_buckets (updated_at);
 
 ALTER TABLE public.rate_limit_buckets ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.rate_limit_buckets FROM anon, authenticated;
+GRANT ALL ON public.rate_limit_buckets TO service_role;
 -- Refus par défaut : aucune politique anon/authenticated (accès strictement via RPC backend service_role).
 
 -- 4. Fonction atomique de limitation de débit (exécutée uniquement par service_role)

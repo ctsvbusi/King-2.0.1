@@ -33,6 +33,7 @@ alter table public.otp_rate_limits enable row level security;
 -- Aucune policy SELECT/INSERT/UPDATE/DELETE pour `anon` ni `authenticated`.
 -- Seule la clé serveur `SUPABASE_SERVICE_ROLE_KEY` peut lire/écrire cette table.
 revoke all on public.otp_rate_limits from anon, authenticated;
+grant all on public.otp_rate_limits to service_role;
 
 -- Nettoyage périodique des enregistrements expirés (> 24 h)
 create or replace function public.cleanup_expired_otp_rate_limits()
@@ -52,3 +53,4 @@ end;
 $$;
 
 revoke execute on function public.cleanup_expired_otp_rate_limits() from public, anon, authenticated;
+grant execute on function public.cleanup_expired_otp_rate_limits() to service_role;

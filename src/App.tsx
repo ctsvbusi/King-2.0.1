@@ -837,6 +837,21 @@ export default function App() {
               store.validateClientProject(requestId, decision, note)
             }
             onGoNewProject={handleOpenNewProject}
+            onOpenAdmin={
+              currentUser?.role === 'admin'
+                ? () => {
+                    setSpace('admin');
+                    setCurrentPath('/admin');
+                    if (
+                      typeof window !== 'undefined' &&
+                      normalizePath(window.location.pathname) !== '/admin'
+                    ) {
+                      window.history.pushState({}, '', '/admin');
+                    }
+                    setAdminTab('projects');
+                  }
+                : undefined
+            }
             onLogout={() => {
               store.logout();
               setClientTab('accueil');

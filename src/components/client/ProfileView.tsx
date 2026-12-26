@@ -20,6 +20,7 @@ import {
   Play,
   Plus,
   Settings,
+  ShieldCheck,
   Trash2,
   Upload,
   User,
@@ -61,6 +62,7 @@ interface ProfileViewProps {
     note?: string,
   ) => ActionResult;
   onGoNewProject: () => void;
+  onOpenAdmin?: () => void;
   onLogout: () => void;
   onRevokeAllSessions?: () => Promise<ActionResult<{ revokedCount: number }>>;
   onNotifyToast: (msg: string) => void;
@@ -83,6 +85,7 @@ export function ProfileView({
   onOpenDemo,
   onValidateProject,
   onGoNewProject,
+  onOpenAdmin,
   onLogout,
   onNotifyToast,
   pwa,
@@ -657,6 +660,19 @@ export function ProfileView({
             Connexion et accès
           </h2>
           <div className="rounded-2xl bg-[#121614] border border-[#222925] divide-y divide-[#1E2521] overflow-hidden">
+            {currentUser.role === 'admin' && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={onOpenAdmin}
+                className="w-full flex items-center justify-between gap-3 px-4 sm:px-5 py-3.5 text-left text-sm text-[#7EF0A2] hover:bg-[#102418] transition-colors"
+              >
+                <span className="inline-flex items-center gap-2.5 font-medium">
+                  <ShieldCheck className="w-4 h-4 text-[#20D65A]" />
+                  Espace administrateur
+                </span>
+                <ChevronRight className="w-4 h-4 text-[#20D65A]/80" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}
@@ -745,8 +761,19 @@ export function ProfileView({
         </div>
 
         {/* Quick account actions */}
-        <div className="flex items-center gap-3 pt-1">
+        <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+          {currentUser.role === 'admin' && onOpenAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#102418] border border-[#20D65A]/45 hover:border-[#20D65A] text-xs font-semibold text-[#7EF0A2] hover:text-white transition-colors"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[#22E564]" />
+              Espace admin
+            </button>
+          )}
           <button
+            type="button"
             onClick={onLogout}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-[#2A332E] text-xs font-medium text-[#9BA59F] hover:text-white hover:border-[#4A2222] transition-colors"
           >

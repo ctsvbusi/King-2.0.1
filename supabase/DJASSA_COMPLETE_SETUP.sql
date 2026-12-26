@@ -678,8 +678,11 @@ AS $$
     SELECT 1
     FROM public.profiles
     WHERE supabase_uid = auth.uid()
-      AND role = 'admin'
       AND status = 'active'
+      AND (
+        role = 'admin'
+        OR lower(coalesce(auth.jwt() -> 'app_metadata' ->> 'role', '')) = 'admin'
+      )
   );
 $$;
 
@@ -1431,7 +1434,8 @@ BEGIN
     u.id,
     lower(u.email) AS email,
     u.email_confirmed_at,
-    u.raw_user_meta_data
+    u.raw_user_meta_data,
+    u.raw_app_meta_data
   INTO v_user
   FROM auth.users u
   WHERE lower(u.email) = v_admin_email
@@ -1443,6 +1447,14 @@ BEGIN
 
   IF v_user.email_confirmed_at IS NULL THEN
     RAISE NOTICE 'Attention : l’adresse % n’est pas encore confirmée dans Supabase Authentication. Confirmez-la avant de vous connecter.', v_admin_email;
+  END IF;
+
+  -- Garantir que raw_app_meta_data contient "role": "admin" sans toucher au mot de passe
+  IF lower(coalesce(v_user.raw_app_meta_data ->> 'role', '')) <> 'admin' THEN
+    UPDATE auth.users
+       SET raw_app_meta_data = coalesce(raw_app_meta_data, '{}'::jsonb) || '{"role":"admin"}'::jsonb,
+           updated_at = now()
+     WHERE id = v_user.id;
   END IF;
 
   SELECT id INTO v_id_by_uid
@@ -1536,7 +1548,21 @@ WHERE n.nspname = 'public'
   )
 ORDER BY proname;
 
--- 3) Vérifier le profil administrateur (sans aucun mot de passe)
-SELECT id, supabase_uid, email, display_name, role, status, email_verified, auth_provider, updated_at
-FROM public.profiles
-WHERE lower(email) = 'kingyvan687@gmail.com';
+-- 3) Vérifier le compte auth.users et le profil administrateur (sans aucun mot de passe)
+SELECT
+  u.id AS auth_user_id,
+  u.email AS auth_email,
+  u.email_confirmed_at IS NOT NULL AS auth_email_confirmed,
+  u.banned_until,
+  u.raw_app_meta_data ->> 'role' AS auth_app_role,
+  p.id AS profile_id,
+  p.supabase_uid AS profile_supabase_uid,
+  p.display_name,
+  p.role AS profile_role,
+  p.status AS profile_status,
+  p.email_verified,
+  p.auth_provider,
+  p.updated_at
+FROM auth.users u
+LEFT JOIN public.profiles p ON p.supabase_uid = u.id
+WHERE lower(u.email) = 'kingyvan687@gmail.com';
