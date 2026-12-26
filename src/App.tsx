@@ -379,6 +379,13 @@ export default function App() {
                 setAuthMessage(undefined);
                 if (user.role === 'admin') {
                   setSpace('admin');
+                  setCurrentPath('/admin');
+                  if (
+                    typeof window !== 'undefined' &&
+                    normalizePath(window.location.pathname) !== '/admin'
+                  ) {
+                    window.history.pushState({}, '', '/admin');
+                  }
                   setAdminTab('projects');
                   showToast(`Bienvenue, ${user.name} (Espace administrateur).`);
                 } else {

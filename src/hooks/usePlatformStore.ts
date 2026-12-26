@@ -47,6 +47,7 @@ import {
   isSupabaseRecoveryPending,
   resendSupabaseVerificationEmail,
   setSupabaseRememberMode,
+  setSupabaseSessionTokens,
   signInWithSupabaseEmail,
   signInWithSupabaseGoogle,
   signOutSupabaseClient,
@@ -88,21 +89,102 @@ function createHistoryEntry(action: string, detail: string, actorName: string): 
   };
 }
 
+function mergeUserRecords(existing: UserAccount, incoming: UserAccount): UserAccount {
+  const existingIsAdmin = existing.role === 'admin';
+  const incomingIsAdmin = incoming.role === 'admin';
+  const canonical =
+    incomingIsAdmin && !existingIsAdmin
+      ? incoming
+      : existingIsAdmin && !incomingIsAdmin
+        ? existing
+        : Date.parse(incoming.lastActiveAt || '') >= Date.parse(existing.lastActiveAt || '')
+          ? incoming
+          : existing;
+  const secondary = canonical === incoming ? existing : incoming;
+  return {
+    ...secondary,
+    ...canonical,
+    password: '',
+    role: existingIsAdmin || incomingIsAdmin ? 'admin' : canonical.role,
+    verified: Boolean(existing.verified || incoming.verified),
+    phone: canonical.phone || secondary.phone,
+    bio: canonical.bio || secondary.bio || '',
+    location: canonical.location || secondary.location || '',
+    website: canonical.website || secondary.website,
+    avatarUrl: canonical.avatarUrl || secondary.avatarUrl,
+    devices:
+      (canonical.devices?.length ?? 0) >= (secondary.devices?.length ?? 0)
+        ? canonical.devices
+        : secondary.devices,
+    createdAt:
+      Date.parse(existing.createdAt || '') && Date.parse(incoming.createdAt || '')
+        ? Date.parse(existing.createdAt) <= Date.parse(incoming.createdAt)
+          ? existing.createdAt
+          : incoming.createdAt
+        : canonical.createdAt || secondary.createdAt,
+  };
+}
+
+function deduplicateUsersByEmail(users: UserAccount[]): {
+  users: UserAccount[];
+  idRemap: Record<string, string>;
+} {
+  const byEmail = new Map<string, UserAccount>();
+  const idRemap: Record<string, string> = {};
+
+  for (const rawUser of users) {
+    const clean: UserAccount = { ...rawUser, password: '' };
+    const emailKey = (clean.email || '').trim().toLowerCase();
+    if (!emailKey) {
+      byEmail.set(`__id__:${clean.id}`, clean);
+      continue;
+    }
+    const prev = byEmail.get(emailKey);
+    if (!prev) {
+      byEmail.set(emailKey, clean);
+      continue;
+    }
+    const merged = mergeUserRecords(prev, clean);
+    if (prev.id !== merged.id) idRemap[prev.id] = merged.id;
+    if (clean.id !== merged.id) idRemap[clean.id] = merged.id;
+    byEmail.set(emailKey, merged);
+  }
+
+  return { users: Array.from(byEmail.values()), idRemap };
+}
+
 function normalizeDatabase(raw: AppDatabase): AppDatabase {
-  const users = Array.isArray(raw.users)
+  const rawUsers = Array.isArray(raw.users)
     ? raw.users.map((u) => ({ ...u, password: '' })) // Scrub any legacy plaintext passwords stored in browser
     : [];
+  const { users, idRemap } = deduplicateUsersByEmail(rawUsers);
+  const remapId = (id: string) => idRemap[id] || id;
+  const hasRemap = Object.keys(idRemap).length > 0;
 
   return {
     ...EMPTY_DATABASE,
     ...raw,
     users,
-    projects: Array.isArray(raw.projects) ? raw.projects : [],
-    requests: Array.isArray(raw.requests) ? raw.requests : [],
-    likes: Array.isArray(raw.likes) ? raw.likes : [],
-    conversations: Array.isArray(raw.conversations) ? raw.conversations : [],
-    messages: Array.isArray(raw.messages) ? raw.messages : [],
-    notifications: Array.isArray(raw.notifications) ? raw.notifications : [],
+    projects: Array.isArray(raw.projects)
+      ? raw.projects.map((p) =>
+          hasRemap && p.linkedClientId ? { ...p, linkedClientId: remapId(p.linkedClientId) } : p,
+        )
+      : [],
+    requests: Array.isArray(raw.requests)
+      ? raw.requests.map((r) => (hasRemap ? { ...r, clientId: remapId(r.clientId) } : r))
+      : [],
+    likes: Array.isArray(raw.likes)
+      ? raw.likes.map((l) => (hasRemap ? { ...l, userId: remapId(l.userId) } : l))
+      : [],
+    conversations: Array.isArray(raw.conversations)
+      ? raw.conversations.map((c) => (hasRemap ? { ...c, clientId: remapId(c.clientId) } : c))
+      : [],
+    messages: Array.isArray(raw.messages)
+      ? raw.messages.map((m) => (hasRemap ? { ...m, senderId: remapId(m.senderId) } : m))
+      : [],
+    notifications: Array.isArray(raw.notifications)
+      ? raw.notifications.map((n) => (hasRemap ? { ...n, recipientId: remapId(n.recipientId) } : n))
+      : [],
     activities: Array.isArray(raw.activities) ? raw.activities : [],
     auditLogs: Array.isArray(raw.auditLogs) ? raw.auditLogs : [],
     settings: {
@@ -270,12 +352,14 @@ export function usePlatformStore() {
             lastActiveAt: now,
             devices: existing?.devices,
           };
-          const exists = prev.users.some((u) => u.id === syncedUser.id);
+          const emailLower = syncedUser.email.trim().toLowerCase();
+          const withoutDupes = prev.users.filter(
+            (u) => u.id !== syncedUser.id && u.email.trim().toLowerCase() !== emailLower,
+          );
+          const { users: nextUsers } = deduplicateUsersByEmail([syncedUser, ...withoutDupes]);
           return {
             ...prev,
-            users: exists
-              ? prev.users.map((u) => (u.id === syncedUser.id ? syncedUser : u))
-              : [syncedUser, ...prev.users],
+            users: nextUsers,
           };
         });
         setSessionUserId(srvUser.id);
@@ -413,12 +497,14 @@ export function usePlatformStore() {
         activeUser.name,
       );
       setDb((prev) => {
-        const exists = prev.users.some((u) => u.id === activeUser.id);
+        const emailLower = activeUser.email.trim().toLowerCase();
+        const withoutDupes = prev.users.filter(
+          (u) => u.id !== activeUser.id && u.email.trim().toLowerCase() !== emailLower,
+        );
+        const { users: nextUsers } = deduplicateUsersByEmail([activeUser, ...withoutDupes]);
         return {
           ...prev,
-          users: exists
-            ? prev.users.map((u) => (u.id === activeUser.id ? activeUser : u))
-            : [activeUser, ...prev.users],
+          users: nextUsers,
           auditLogs: [log, ...(prev.auditLogs ?? [])].slice(0, 250),
         };
       });
@@ -454,6 +540,8 @@ export function usePlatformStore() {
         if (res.code === 'EMAIL_NOT_VERIFIED') {
           void signOutSupabaseClient();
         }
+        // If ADMIN_PASSWORD_CHECK_REQUIRED, ignore silent background re-exchange
+        // so an already-verified HttpOnly admin session stays intact on reload.
       }
     };
 
@@ -483,36 +571,30 @@ export function usePlatformStore() {
       rememberMe = false,
     ): Promise<ActionResult<UserAccount>> => {
       const normalized = email.trim().toLowerCase();
-      setSupabaseRememberMode(rememberMe);
 
-      // 1) Try native Supabase Auth Email/Password first (enforces email_confirmed_at)
-      const sbRes = await signInWithSupabaseEmail(normalized, password);
-      if (sbRes.ok) {
-        exchangingTokenRef.current = sbRes.accessToken;
-        const exchange = await serverSupabaseLogin(sbRes.accessToken, rememberMe);
-        if (!exchange.ok) {
-          exchangingTokenRef.current = null;
-          void signOutSupabaseClient();
-          return { ok: false, code: exchange.code, error: exchange.error };
-        }
-        return {
-          ok: true,
-          data: applyServerAuthenticatedUser(exchange.data.user, {
-            avatarUrl: exchange.data.picture || sbRes.photoURL,
-          }),
-        };
-      }
-      if (sbRes.code === 'EMAIL_NOT_VERIFIED') {
-        return { ok: false, code: 'EMAIL_NOT_VERIFIED', error: sbRes.error };
-      }
-      if (sbRes.code === 'RATE_LIMITED') {
-        return { ok: false, code: 'RATE_LIMITED', error: sbRes.error };
-      }
-
-      // 2) Fallback to server-side login (supports server-only admin/demo accounts or unmigrated accounts)
+      // Always authenticate through the backend first so ADMIN_EMAIL / ADMIN_PASSWORD
+      // are strictly verified server-side and Supabase Auth runs authoritatively on the server.
       const serverRes = await serverLogin(normalized, password, rememberMe);
       if (!serverRes.ok) {
         return { ok: false, code: serverRes.code, error: serverRes.error };
+      }
+
+      const sbSession = serverRes.data.supabaseSession;
+      if (sbSession?.accessToken && sbSession?.refreshToken) {
+        // Keep admin Supabase browser session in sessionStorage only (never localStorage)
+        setSupabaseRememberMode(serverRes.data.user.role === 'admin' ? false : rememberMe);
+        exchangingTokenRef.current = sbSession.accessToken;
+        suppressAutoExchangeRef.current = true;
+        try {
+          await setSupabaseSessionTokens({
+            accessToken: sbSession.accessToken,
+            refreshToken: sbSession.refreshToken,
+          });
+        } finally {
+          suppressAutoExchangeRef.current = false;
+        }
+      } else {
+        setSupabaseRememberMode(serverRes.data.user.role === 'admin' ? false : rememberMe);
       }
 
       return { ok: true, data: applyServerAuthenticatedUser(serverRes.data.user) };

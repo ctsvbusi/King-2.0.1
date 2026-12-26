@@ -66,8 +66,6 @@ export interface SecurityEventRecord {
 export interface ServerAccountRecord {
   id: string;
   supabaseUid?: string;
-  /** Legacy historical correlation only — never used for active authentication */
-  firebaseUid?: string;
   name: string;
   firstName?: string;
   lastName?: string;
@@ -193,6 +191,10 @@ function readStore(): SecurityStoreData {
       otpIpGuards:
         parsed.otpIpGuards && typeof parsed.otpIpGuards === 'object' ? parsed.otpIpGuards : {},
     };
+    const deduped = deduplicateAccountsInStore(inMemoryCache);
+    if (deduped) {
+      persistStore(inMemoryCache);
+    }
     return inMemoryCache;
   } catch {
     inMemoryCache = structuredClone(DEFAULT_STORE);
@@ -408,22 +410,134 @@ export function findAccountBySupabaseUid(uid: string): ServerAccountRecord | nul
   return readStore().accounts.find((a) => a.supabaseUid === uid) ?? null;
 }
 
-export function findAccountByFirebaseUid(uid: string): ServerAccountRecord | null {
-  return readStore().accounts.find((a) => a.firebaseUid === uid) ?? null;
+function stripLegacyFirebaseField(account: ServerAccountRecord): ServerAccountRecord {
+  const clean = { ...account } as ServerAccountRecord & { firebaseUid?: unknown };
+  if ('firebaseUid' in clean) {
+    delete clean.firebaseUid;
+  }
+  return clean;
+}
+
+function mergeTwoAccounts(
+  a: ServerAccountRecord,
+  b: ServerAccountRecord,
+): ServerAccountRecord {
+  // Prefer record carrying supabaseUid, then admin role, then newest updatedAt
+  const score = (x: ServerAccountRecord) =>
+    (x.supabaseUid ? 4 : 0) + (x.role === 'admin' ? 2 : 0) + (x.emailVerified ? 1 : 0);
+  const primary =
+    score(a) !== score(b)
+      ? score(a) > score(b)
+        ? a
+        : b
+      : new Date(b.updatedAt || 0).getTime() > new Date(a.updatedAt || 0).getTime()
+        ? b
+        : a;
+  const secondary = primary === a ? b : a;
+  return stripLegacyFirebaseField({
+    ...secondary,
+    ...primary,
+    email: (primary.email || secondary.email).trim().toLowerCase(),
+    supabaseUid: primary.supabaseUid || secondary.supabaseUid,
+    role: primary.role === 'admin' || secondary.role === 'admin' ? 'admin' : 'client',
+    status:
+      primary.status === 'banned' || secondary.status === 'banned'
+        ? 'banned'
+        : primary.status === 'suspended' || secondary.status === 'suspended'
+          ? 'suspended'
+          : 'active',
+    emailVerified: Boolean(primary.emailVerified || secondary.emailVerified),
+    passwordHash: primary.passwordHash || secondary.passwordHash || '',
+    firstName: primary.firstName || secondary.firstName,
+    lastName: primary.lastName || secondary.lastName,
+    phone: primary.phone || secondary.phone,
+    createdAt:
+      new Date(secondary.createdAt || Date.now()).getTime() <
+      new Date(primary.createdAt || Date.now()).getTime()
+        ? secondary.createdAt
+        : primary.createdAt,
+  });
+}
+
+function deduplicateAccountsInStore(store: SecurityStoreData): boolean {
+  let changed = false;
+  const byEmail = new Map<string, ServerAccountRecord>();
+  const idRemap = new Map<string, string>();
+
+  for (const rawAcc of store.accounts) {
+    if (!rawAcc || !rawAcc.email) continue;
+    const hadLegacy = 'firebaseUid' in (rawAcc as unknown as Record<string, unknown>);
+    if (hadLegacy) changed = true;
+    const cleanAcc = stripLegacyFirebaseField({
+      ...rawAcc,
+      email: rawAcc.email.trim().toLowerCase(),
+    });
+    const key = cleanAcc.email;
+    const existing = byEmail.get(key);
+    if (!existing) {
+      byEmail.set(key, cleanAcc);
+    } else {
+      changed = true;
+      const merged = mergeTwoAccounts(existing, cleanAcc);
+      if (existing.id !== merged.id) idRemap.set(existing.id, merged.id);
+      if (cleanAcc.id !== merged.id) idRemap.set(cleanAcc.id, merged.id);
+      byEmail.set(key, merged);
+    }
+  }
+
+  if (changed) {
+    store.accounts = Array.from(byEmail.values());
+    if (idRemap.size > 0) {
+      for (const s of store.sessions) {
+        const mapped = idRemap.get(s.userId);
+        if (mapped) s.userId = mapped;
+      }
+      for (const b of store.blocks) {
+        if (b.entityType === 'user') {
+          const mapped = idRemap.get(b.target);
+          if (mapped) b.target = mapped;
+        }
+      }
+    }
+  }
+  return changed;
 }
 
 export function upsertAccount(account: ServerAccountRecord): ServerAccountRecord {
   const store = readStore();
-  const idx = store.accounts.findIndex(
-    (a) => a.id === account.id || a.email.toLowerCase() === account.email.toLowerCase(),
-  );
-  if (idx >= 0) {
-    store.accounts[idx] = account;
+  const normalizedEmail = account.email.trim().toLowerCase();
+  const cleanAccount = stripLegacyFirebaseField({ ...account, email: normalizedEmail });
+  const matches = store.accounts
+    .map((a, idx) => ({ a, idx }))
+    .filter(
+      ({ a }) =>
+        a.id === cleanAccount.id ||
+        (cleanAccount.supabaseUid && a.supabaseUid === cleanAccount.supabaseUid) ||
+        a.email.toLowerCase() === normalizedEmail,
+    );
+
+  if (matches.length === 0) {
+    store.accounts.push(cleanAccount);
   } else {
-    store.accounts.push(account);
+    const keepIdx = matches[0].idx;
+    const oldIds = matches.map((m) => m.a.id).filter((id) => id !== cleanAccount.id);
+    store.accounts[keepIdx] = cleanAccount;
+    if (matches.length > 1) {
+      const dropSet = new Set(matches.slice(1).map((m) => m.idx));
+      store.accounts = store.accounts.filter((_a, idx) => !dropSet.has(idx));
+    }
+    if (oldIds.length > 0) {
+      const oldSet = new Set(oldIds);
+      for (const s of store.sessions) {
+        if (oldSet.has(s.userId)) s.userId = cleanAccount.id;
+      }
+      for (const b of store.blocks) {
+        if (b.entityType === 'user' && oldSet.has(b.target)) b.target = cleanAccount.id;
+      }
+    }
   }
   persistStore(store);
-  return account;
+  return cleanAccount;
 }
 
 export function listPublicAccounts(): Array<Omit<ServerAccountRecord, 'passwordHash'>> {

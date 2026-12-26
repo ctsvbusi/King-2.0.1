@@ -845,7 +845,7 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
   // 2. Otherwise verify as official Supabase Auth access token via supabase.auth.getUser()
   if (token.split('.').length === 3) {
     const sb = await verifySupabaseAccessToken(token);
-    if (sb.ok) {
+    if (sb.ok && !sb.payload.banned) {
       let profile = findAccountBySupabaseUid(sb.payload.uid);
       if (!profile) {
         const remoteProfile = await fetchProfileFromSupabase({
@@ -854,6 +854,8 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
         });
         if (remoteProfile) {
           const nowIso = new Date().toISOString();
+          const resolvedRole: 'client' | 'admin' =
+            remoteProfile.role === 'admin' || sb.payload.appRole === 'admin' ? 'admin' : 'client';
           profile = upsertAccount({
             id: `user_sb_${sha256Hex(sb.payload.uid).slice(0, 12)}`,
             supabaseUid: sb.payload.uid,
@@ -861,7 +863,7 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
             handle: remoteProfile.handle || '@client',
             phone: remoteProfile.phone || sb.payload.phone,
             email: remoteProfile.email,
-            role: remoteProfile.role,
+            role: resolvedRole,
             status: remoteProfile.status,
             passwordHash: '',
             emailVerified: Boolean(remoteProfile.email_verified || sb.payload.emailVerified),
@@ -873,11 +875,13 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
         }
       }
       if (profile && profile.status === 'active' && !isEntityBlocked('user', profile.id)) {
+        const effectiveRole: 'client' | 'admin' =
+          profile.role === 'admin' || sb.payload.appRole === 'admin' ? 'admin' : 'client';
         req.authCtx = {
           userId: profile.id,
           email: profile.email,
           name: profile.name,
-          role: profile.role,
+          role: effectiveRole,
           authProvider: 'supabase',
           authSource: source,
           emailVerified: sb.payload.emailVerified,
@@ -885,20 +889,36 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
           rawToken: token,
         };
       } else if (!profile && sb.payload.emailVerified) {
-        // Valid verified Supabase identity without linked elevated profile -> lowest privilege client only
-        req.authCtx = {
-          userId: sb.payload.uid,
-          email: sb.payload.email || '',
-          name: sb.payload.name || 'Utilisateur',
-          role: 'client',
-          authProvider: 'supabase',
-          authSource: source,
-          emailVerified: true,
-          account: null,
-          rawToken: token,
-        };
+        const effectiveRole: 'client' | 'admin' =
+          sb.payload.appRole === 'admin' ? 'admin' : 'client';
+        if (!isEntityBlocked('user', sb.payload.uid)) {
+          req.authCtx = {
+            userId: sb.payload.uid,
+            email: sb.payload.email || '',
+            name: sb.payload.name || 'Utilisateur',
+            role: effectiveRole,
+            authProvider: 'supabase',
+            authSource: source,
+            emailVerified: true,
+            account: null,
+            rawToken: token,
+          };
+        }
       }
-    } else if (sb.reason !== 'SUPABASE_AUTH_NOT_CONFIGURED') {
+    } else if (sb.ok && sb.payload.banned) {
+      const ip = getClientIp(req);
+      addRiskSignal(ip, 25, 'supabase_banned_user');
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userEmail: sb.payload.email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 60,
+        decision: 'denied',
+        reason: 'Jeton Supabase rejeté : compte banni.',
+      });
+    } else if (!sb.ok && sb.reason !== 'SUPABASE_AUTH_NOT_CONFIGURED') {
       const ip = getClientIp(req);
       addRiskSignal(ip, 15, `invalid_token:${sb.reason}`);
       recordSecurityEvent({

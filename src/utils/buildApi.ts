@@ -957,6 +957,11 @@ export interface ServerAuthResponse {
   expiresAt: string;
   isNewDevice?: boolean;
   user: ServerPublicUser;
+  supabaseSession?: {
+    accessToken: string;
+    refreshToken: string;
+    expiresAt?: number;
+  };
 }
 
 export interface SecurityEventView {

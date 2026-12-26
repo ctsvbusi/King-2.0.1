@@ -15,10 +15,34 @@ import { validateSupabaseUrl } from './supabaseClient.ts';
  *   with `persistSession: false` and `autoRefreshToken: false`.
  */
 
+export type SupabaseAppRole = 'admin' | 'client';
+
+/**
+ * Extracts authoritative role exclusively from `app_metadata.role`
+ * (never from client-editable `user_metadata`).
+ */
+export function extractSupabaseAppRole(
+  appMeta: Record<string, unknown> | null | undefined,
+): SupabaseAppRole | undefined {
+  if (!appMeta || typeof appMeta !== 'object') return undefined;
+  const raw = typeof appMeta.role === 'string' ? appMeta.role.trim().toLowerCase() : '';
+  if (raw === 'admin') return 'admin';
+  if (raw === 'client') return 'client';
+  return undefined;
+}
+
+function isSupabaseUserBanned(user: { banned_until?: string | null }): boolean {
+  if (!user.banned_until) return false;
+  const until = new Date(user.banned_until).getTime();
+  return Number.isFinite(until) && until > Date.now();
+}
+
 export interface VerifiedSupabasePayload {
   uid: string;
   email?: string;
   emailVerified: boolean;
+  appRole?: SupabaseAppRole;
+  banned?: boolean;
   name?: string;
   firstName?: string;
   lastName?: string;
@@ -193,6 +217,8 @@ export async function verifySupabaseAccessToken(
         uid: user.id,
         email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : undefined,
         emailVerified: Boolean(user.email_confirmed_at),
+        appRole: extractSupabaseAppRole(appMeta),
+        banned: isSupabaseUserBanned(user),
         name: nameCandidate,
         firstName: firstNameCandidate,
         lastName: lastNameCandidate,
@@ -331,8 +357,21 @@ export async function verifySupabaseUserPasswordWithUser(
   email: string,
   password: string,
 ): Promise<
-  | { ok: true; payload: VerifiedSupabasePayload }
-  | { ok: false; code: 'NOT_CONFIGURED' | 'EMAIL_NOT_VERIFIED' | 'INVALID_CREDENTIALS' | 'RATE_LIMITED' | 'UNAVAILABLE' }
+  | {
+      ok: true;
+      payload: VerifiedSupabasePayload;
+      session?: { accessToken: string; refreshToken: string; expiresAt?: number };
+    }
+  | {
+      ok: false;
+      code:
+        | 'NOT_CONFIGURED'
+        | 'EMAIL_NOT_VERIFIED'
+        | 'ACCOUNT_BANNED'
+        | 'INVALID_CREDENTIALS'
+        | 'RATE_LIMITED'
+        | 'UNAVAILABLE';
+    }
 > {
   const url = getConfiguredSupabaseUrl();
   const apiKey = getVerifyApiKey();
@@ -355,12 +394,18 @@ export async function verifySupabaseUserPasswordWithUser(
       if (msg.includes('email not confirmed')) {
         return { ok: false, code: 'EMAIL_NOT_VERIFIED' };
       }
+      if (msg.includes('banned') || msg.includes('user_banned')) {
+        return { ok: false, code: 'ACCOUNT_BANNED' };
+      }
       if (msg.includes('rate limit') || msg.includes('too many')) {
         return { ok: false, code: 'RATE_LIMITED' };
       }
       return { ok: false, code: 'INVALID_CREDENTIALS' };
     }
     const user = data.user;
+    if (isSupabaseUserBanned(user)) {
+      return { ok: false, code: 'ACCOUNT_BANNED' };
+    }
     const meta = (user.user_metadata ?? {}) as Record<string, unknown>;
     const appMeta = (user.app_metadata ?? {}) as Record<string, unknown>;
     const nameCandidate =
@@ -375,6 +420,8 @@ export async function verifySupabaseUserPasswordWithUser(
         uid: user.id,
         email: typeof user.email === 'string' ? user.email.trim().toLowerCase() : email.trim().toLowerCase(),
         emailVerified: Boolean(user.email_confirmed_at),
+        appRole: extractSupabaseAppRole(appMeta),
+        banned: false,
         name: nameCandidate,
         firstName:
           typeof meta.first_name === 'string' && meta.first_name.trim()
@@ -398,6 +445,14 @@ export async function verifySupabaseUserPasswordWithUser(
               : undefined,
         signInProvider: typeof appMeta.provider === 'string' ? appMeta.provider : undefined,
       },
+      session:
+        data.session?.access_token && data.session?.refresh_token
+          ? {
+              accessToken: data.session.access_token,
+              refreshToken: data.session.refresh_token,
+              expiresAt: data.session.expires_at,
+            }
+          : undefined,
     };
   } catch {
     return { ok: false, code: 'UNAVAILABLE' };

@@ -80,9 +80,31 @@ function isDemoAuthAllowed(): boolean {
   return process.env.NODE_ENV !== 'production';
 }
 
+function getConfiguredAdminEmail(): string | null {
+  const email = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  return EMAIL_RE.test(email) ? email : null;
+}
+
 function getEnvAdminPassword(): string | null {
   const pw = (process.env.ADMIN_PASSWORD || '').trim();
   return pw.length >= 8 ? pw : null;
+}
+
+function safeSecretEquals(provided: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function resolveAuthoritativeRole(input: {
+  appRole?: 'admin' | 'client';
+  remoteProfileRole?: 'admin' | 'client';
+  fallbackRole?: 'admin' | 'client';
+}): 'admin' | 'client' {
+  if (input.appRole === 'admin' || input.remoteProfileRole === 'admin') {
+    return 'admin';
+  }
+  return input.remoteProfileRole || input.fallbackRole || 'client';
 }
 
 function getDemoDevPassword(role: 'admin' | 'client'): string {
@@ -96,33 +118,14 @@ function getDemoDevPassword(role: 'admin' | 'client'): string {
 
 export function ensureBootstrapAccounts(): void {
   const now = new Date().toISOString();
-  const envAdminPassword = getEnvAdminPassword();
+  const hasRealAdminConfig = Boolean(getConfiguredAdminEmail() || getEnvAdminPassword());
   const existingAdmin =
     findAccountById('user_admin_demo') ||
-    findAccountByEmail('admin@kingyvan.demo') ||
-    (() => {
-      const pub = listPublicAccounts().find((a) => a.role === 'admin');
-      return pub ? findAccountById(pub.id) : null;
-    })();
+    findAccountByEmail('admin@kingyvan.demo');
 
-  if (envAdminPassword) {
-    // Configured ADMIN_PASSWORD env var always overrides admin credential hash
-    upsertAccount({
-      id: existingAdmin?.id || 'user_admin_demo',
-      name: existingAdmin?.name || 'King Yvan',
-      handle: existingAdmin?.handle || '@kingyvan',
-      email: existingAdmin?.email || 'admin@kingyvan.demo',
-      role: 'admin',
-      status: 'active',
-      passwordHash: hashPassword(envAdminPassword),
-      emailVerified: true,
-      isDemoAccount: false,
-      createdAt: existingAdmin?.createdAt || now,
-      updatedAt: now,
-      lastActiveAt: existingAdmin?.lastActiveAt || now,
-    });
-    markAdminClaimed();
-  } else if (!existingAdmin && !isAdminClaimed() && isDemoAuthAllowed()) {
+  // Never create or overwrite a local fake admin account from ADMIN_EMAIL / ADMIN_PASSWORD.
+  // Real admin authentication must always go through Supabase Auth.
+  if (!existingAdmin && !hasRealAdminConfig && !isAdminClaimed() && isDemoAuthAllowed()) {
     // Preview-only non-production demo admin (ephemeral CSPRNG hash, accessed via gated /api/auth/demo-login)
     upsertAccount({
       id: 'user_admin_demo',
@@ -278,6 +281,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       },
       adminSetupRequired:
         !getEnvAdminPassword() &&
+        !getConfiguredAdminEmail() &&
         !isAdminClaimed() &&
         !isDemoAuthAllowed() &&
         !isSupabaseAuthVerifierConfigured(),
@@ -371,6 +375,20 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     }
 
     const sb = verified.payload;
+    if (sb.banned) {
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userEmail: sb.email,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 55,
+        decision: 'denied',
+        reason: 'Connexion Supabase refusée : compte banni.',
+      });
+      res.status(403).json({ error: 'Ce compte est temporairement restreint. Contactez l’administrateur.' });
+      return;
+    }
     const cleanEmail = (sb.email || '').trim().toLowerCase();
     if (!cleanEmail || !EMAIL_RE.test(cleanEmail)) {
       res.status(400).json({ error: 'Aucune adresse e-mail valide n’a été fournie.' });
@@ -390,6 +408,27 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       res.status(403).json({
         code: 'EMAIL_NOT_VERIFIED',
         error: 'Veuillez confirmer votre adresse e-mail via le lien reçu avant de vous connecter.',
+      });
+      return;
+    }
+
+    // Prevent bypassing server-side ADMIN_EMAIL + ADMIN_PASSWORD validation via direct browser token exchange
+    const configuredAdminEmail = getConfiguredAdminEmail();
+    const configuredAdminPassword = getEnvAdminPassword();
+    if (configuredAdminEmail && configuredAdminPassword && cleanEmail === configuredAdminEmail) {
+      recordSecurityEvent({
+        eventType: 'access_denied',
+        userEmail: cleanEmail,
+        ip,
+        endpoint: req.path,
+        method: req.method,
+        riskScore: 25,
+        decision: 'denied',
+        reason: 'Échange direct de jeton refusé pour ADMIN_EMAIL : validation serveur requise via /api/auth/login.',
+      });
+      res.status(403).json({
+        code: 'ADMIN_PASSWORD_CHECK_REQUIRED',
+        error: 'Veuillez vous connecter avec votre adresse e-mail et votre mot de passe sur le formulaire de connexion.',
       });
       return;
     }
@@ -421,7 +460,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           firstName: existingByEmail.firstName || sb.firstName,
           lastName: existingByEmail.lastName || sb.lastName,
           phone: existingByEmail.phone || remoteProfile?.phone || sb.phone,
-          role: remoteProfile ? remoteProfile.role : existingByEmail.role,
+          role: resolveAuthoritativeRole({
+            appRole: sb.appRole,
+            remoteProfileRole: remoteProfile?.role,
+            fallbackRole: existingByEmail.role,
+          }),
           status: remoteProfile ? remoteProfile.status : existingByEmail.status,
           suspensionReason: remoteProfile
             ? remoteProfile.suspension_reason || undefined
@@ -456,7 +499,10 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             phone: remoteProfile.phone || sb.phone,
             handle: remoteProfile.handle || `@${rawHandle || 'client'}`,
             email: remoteProfile.email || cleanEmail,
-            role: remoteProfile.role, // Server-authoritative role from Supabase profiles table
+            role: resolveAuthoritativeRole({
+              appRole: sb.appRole,
+              remoteProfileRole: remoteProfile.role,
+            }),
             status: remoteProfile.status,
             suspensionReason: remoteProfile.suspension_reason || undefined,
             passwordHash: '',
@@ -467,7 +513,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
           };
         } else {
           isNewAccount = true;
-          // CRITICAL: Role strictly hardcoded to 'client' server-side (never read from metadata)
+          // Role comes exclusively from app_metadata.role (never user_metadata); defaults to 'client'
           account = {
             id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
             supabaseUid: sb.uid,
@@ -477,7 +523,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             phone: sb.phone,
             handle: `@${rawHandle || 'client'}`,
             email: cleanEmail,
-            role: 'client',
+            role: resolveAuthoritativeRole({ appRole: sb.appRole }),
             status: 'active',
             passwordHash: '', // External Supabase identity (cannot log in with empty local password)
             emailVerified: true,
@@ -503,7 +549,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         firstName: account.firstName || sb.firstName,
         lastName: account.lastName || sb.lastName,
         phone: account.phone || remoteProfile?.phone || sb.phone,
-        role: remoteProfile ? remoteProfile.role : account.role,
+        role: resolveAuthoritativeRole({
+          appRole: sb.appRole,
+          remoteProfileRole: remoteProfile?.role,
+          fallbackRole: account.role,
+        }),
         status: remoteProfile ? remoteProfile.status : account.status,
         suspensionReason: remoteProfile
           ? remoteProfile.suspension_reason || undefined
@@ -697,120 +747,331 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    let account = findAccountByEmail(cleanEmail);
-    let valid = account ? verifyPassword(cleanPass, account.passwordHash) : false;
-    let authProvider: 'local' | 'supabase' = 'local';
+    const configuredAdminEmail = getConfiguredAdminEmail();
+    const configuredAdminPassword = getEnvAdminPassword();
+    const isConfiguredAdminTarget = Boolean(
+      configuredAdminEmail && cleanEmail === configuredAdminEmail,
+    );
 
-    // Serverless-safe fallback: if no local password match, verify credentials directly against Supabase Auth
-    if (!valid && isSupabaseAuthVerifierConfigured() && (!account || !account.passwordHash)) {
-      const sbCheck = await verifySupabaseUserPasswordWithUser(cleanEmail, cleanPass);
-      if (sbCheck.ok) {
-        const sb = sbCheck.payload;
-        if (!sb.emailVerified) {
-          recordSecurityEvent({
-            eventType: 'access_denied',
-            userEmail: cleanEmail,
-            ip,
-            endpoint: req.path,
-            method: req.method,
-            riskScore: 15,
-            decision: 'denied',
-            reason: 'Connexion refusée : adresse e-mail Supabase non vérifiée.',
+    let account = findAccountByEmail(cleanEmail);
+    let valid = false;
+    let authProvider: 'local' | 'supabase' = 'local';
+    let supabaseSession:
+      | { accessToken: string; refreshToken: string; expiresAt?: number }
+      | undefined;
+
+    // 1. Strict server-side ADMIN_EMAIL + ADMIN_PASSWORD + Supabase Auth + admin role check
+    if (isConfiguredAdminTarget) {
+      if (!configuredAdminPassword) {
+        res.status(503).json({
+          error: 'Configuration administrateur incomplète sur le serveur (ADMIN_PASSWORD manquant ou trop court).',
+        });
+        return;
+      }
+      if (!isSupabaseAuthVerifierConfigured()) {
+        res.status(503).json({
+          error: 'Supabase Auth n’est pas encore configuré sur ce serveur.',
+        });
+        return;
+      }
+
+      const envMatch =
+        safeSecretEquals(cleanEmail, configuredAdminEmail!) &&
+        safeSecretEquals(cleanPass, configuredAdminPassword);
+      if (!envMatch) {
+        const { score } = addRiskSignal(ip, 25, 'admin_env_login_failed');
+        if (score >= 85) {
+          createBlockRecord({
+            entityType: 'ip_temp',
+            target: hashIpKey(ip),
+            targetLabel: 'Tentatives répétées de connexion admin',
+            reason: 'Échecs multiples de connexion administrateur.',
+            riskScore: score,
+            permanent: false,
+            durationMinutes: 15,
+            createdBy: 'auto-bruteforce',
           });
+        }
+        recordSecurityEvent({
+          eventType: 'auth_login_failed',
+          userEmail: cleanEmail,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: score,
+          decision: score >= 85 ? 'temp_blocked' : 'denied',
+          reason: 'Échec de connexion administrateur (identifiants non concordants avec la configuration serveur).',
+        });
+        await sleep(300 + Math.min(900, score * 6));
+        res.status(401).json({ error: 'Adresse e-mail ou mot de passe incorrect.' });
+        return;
+      }
+
+      const sbAdminCheck = await verifySupabaseUserPasswordWithUser(cleanEmail, cleanPass);
+      if (!sbAdminCheck.ok) {
+        if (sbAdminCheck.code === 'EMAIL_NOT_VERIFIED') {
+          res.status(403).json({
+            code: 'EMAIL_NOT_VERIFIED',
+            error: 'Votre adresse e-mail n’est pas encore vérifiée dans Supabase Authentication.',
+          });
+          return;
+        }
+        if (sbAdminCheck.code === 'ACCOUNT_BANNED') {
+          res.status(403).json({
+            error: 'Ce compte administrateur est bloqué dans Supabase Authentication.',
+          });
+          return;
+        }
+        if (sbAdminCheck.code === 'RATE_LIMITED') {
+          res.status(429).json({
+            error: 'Trop de tentatives détectées. Patientez quelques minutes avant de réessayer.',
+          });
+          return;
+        }
+        if (sbAdminCheck.code === 'NOT_CONFIGURED' || sbAdminCheck.code === 'UNAVAILABLE') {
+          res.status(503).json({
+            error: 'Service Supabase Auth temporairement indisponible.',
+          });
+          return;
+        }
+        addRiskSignal(ip, 20, 'admin_supabase_auth_failed');
+        await sleep(250);
+        res.status(401).json({ error: 'Adresse e-mail ou mot de passe incorrect.' });
+        return;
+      }
+
+      const sb = sbAdminCheck.payload;
+      if (!sb.emailVerified) {
+        res.status(403).json({
+          code: 'EMAIL_NOT_VERIFIED',
+          error: 'Votre adresse e-mail n’est pas encore vérifiée dans Supabase Authentication.',
+        });
+        return;
+      }
+
+      const sbConfigured = getSupabaseStatus().configured;
+      let remoteRes = sbConfigured
+        ? await fetchProfileFromSupabaseResult({ supabaseUid: sb.uid })
+        : { ok: false as const, transient: true as const };
+      if (sbConfigured && remoteRes.ok && !remoteRes.profile) {
+        remoteRes = await fetchProfileFromSupabaseResult({ email: cleanEmail });
+      }
+      const remoteProfile = remoteRes.ok ? remoteRes.profile : null;
+
+      if (remoteProfile && remoteProfile.status !== 'active') {
+        recordSecurityEvent({
+          eventType: 'access_denied',
+          userEmail: cleanEmail,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 45,
+          decision: 'denied',
+          reason: `Connexion administrateur refusée : profil Supabase ${remoteProfile.status}.`,
+        });
+        res.status(403).json({
+          error:
+            remoteProfile.suspension_reason ||
+            'Ce compte est temporairement restreint. Contactez le support.',
+        });
+        return;
+      }
+
+      const hasVerifiedAdminRole =
+        sb.appRole === 'admin' || remoteProfile?.role === 'admin';
+      if (!hasVerifiedAdminRole) {
+        recordSecurityEvent({
+          eventType: 'access_denied',
+          userEmail: cleanEmail,
+          ip,
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 50,
+          decision: 'denied',
+          reason: 'Connexion administrateur refusée : rôle admin absent dans Supabase Auth et public.profiles.',
+        });
+        res.status(403).json({
+          error: 'Accès refusé : ce compte ne possède pas le rôle administrateur vérifié dans Supabase.',
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const displayName = (
+        account?.name ||
+        remoteProfile?.display_name ||
+        sb.name ||
+        'King Yvan'
+      )
+        .trim()
+        .slice(0, 80);
+      account = {
+        ...(account ?? {}),
+        id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+        supabaseUid: sb.uid,
+        name: displayName,
+        firstName: account?.firstName || sb.firstName,
+        lastName: account?.lastName || sb.lastName,
+        phone: account?.phone || remoteProfile?.phone || sb.phone,
+        handle: account?.handle || remoteProfile?.handle || '@kingyvan',
+        email: cleanEmail,
+        role: 'admin',
+        status: 'active',
+        passwordHash: '', // Never store ADMIN_PASSWORD hash in local store
+        emailVerified: true,
+        isDemoAccount: false,
+        createdAt: account?.createdAt || remoteProfile?.created_at || nowIso,
+        updatedAt: nowIso,
+        lastActiveAt: nowIso,
+      };
+      upsertAccount(account);
+      await upsertProfileInSupabase(
+        {
+          supabase_uid: sb.uid,
+          email: account.email,
+          display_name: account.name,
+          handle: account.handle,
+          phone: account.phone ?? null,
+          role: 'admin',
+          status: 'active',
+          email_verified: true,
+          auth_provider: 'supabase',
+        },
+        { preserveExistingRole: false },
+      );
+      valid = true;
+      authProvider = 'supabase';
+      supabaseSession = sbAdminCheck.session;
+    } else {
+      // 2. Non-ADMIN_EMAIL users: authenticate against Supabase Auth first when configured
+      if (isSupabaseAuthVerifierConfigured()) {
+        const sbCheck = await verifySupabaseUserPasswordWithUser(cleanEmail, cleanPass);
+        if (sbCheck.ok) {
+          const sb = sbCheck.payload;
+          if (!sb.emailVerified) {
+            recordSecurityEvent({
+              eventType: 'access_denied',
+              userEmail: cleanEmail,
+              ip,
+              endpoint: req.path,
+              method: req.method,
+              riskScore: 15,
+              decision: 'denied',
+              reason: 'Connexion refusée : adresse e-mail Supabase non vérifiée.',
+            });
+            res.status(403).json({
+              code: 'EMAIL_NOT_VERIFIED',
+              error:
+                'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
+            });
+            return;
+          }
+          const nowIso = new Date().toISOString();
+          const sbConfigured = getSupabaseStatus().configured;
+          let remoteRes = sbConfigured
+            ? await fetchProfileFromSupabaseResult({ supabaseUid: sb.uid })
+            : { ok: false as const, transient: true as const };
+          if (sbConfigured && remoteRes.ok && !remoteRes.profile) {
+            remoteRes = await fetchProfileFromSupabaseResult({ email: cleanEmail });
+          }
+          const remoteProfile = remoteRes.ok ? remoteRes.profile : null;
+          const displayName = (
+            account?.name ||
+            remoteProfile?.display_name ||
+            sb.name ||
+            cleanEmail.split('@')[0] ||
+            'Utilisateur'
+          )
+            .trim()
+            .slice(0, 80);
+          const rawHandle = displayName
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .replace(/[^a-z0-9]+/g, '.')
+            .replace(/^\.+|\.+$/g, '');
+          const isBrandNewSbAccount = !account && !remoteProfile;
+          account = account
+            ? {
+                ...account,
+                supabaseUid: account.supabaseUid || sb.uid,
+                emailVerified: true,
+                phone: account.phone || remoteProfile?.phone || sb.phone,
+                role: resolveAuthoritativeRole({
+                  appRole: sb.appRole,
+                  remoteProfileRole: remoteProfile?.role,
+                  fallbackRole: account.role,
+                }),
+                status: remoteProfile ? remoteProfile.status : account.status,
+                suspensionReason: remoteProfile
+                  ? remoteProfile.suspension_reason || undefined
+                  : account.suspensionReason,
+                updatedAt: nowIso,
+                lastActiveAt: nowIso,
+              }
+            : {
+                id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
+                supabaseUid: sb.uid,
+                name: displayName,
+                firstName: sb.firstName,
+                lastName: sb.lastName,
+                phone: remoteProfile?.phone || sb.phone,
+                handle: remoteProfile?.handle || `@${rawHandle || 'client'}`,
+                email: remoteProfile?.email || cleanEmail,
+                role: resolveAuthoritativeRole({
+                  appRole: sb.appRole,
+                  remoteProfileRole: remoteProfile?.role,
+                }),
+                status: remoteProfile?.status || 'active',
+                suspensionReason: remoteProfile?.suspension_reason || undefined,
+                passwordHash: '',
+                emailVerified: true,
+                createdAt: remoteProfile?.created_at || nowIso,
+                updatedAt: nowIso,
+                lastActiveAt: nowIso,
+              };
+          upsertAccount(account);
+          await upsertProfileInSupabase(
+            {
+              supabase_uid: sb.uid,
+              email: account.email,
+              display_name: account.name,
+              handle: account.handle,
+              phone: account.phone ?? null,
+              role: account.role,
+              status: account.status,
+              email_verified: true,
+              auth_provider: 'supabase',
+            },
+            { preserveExistingRole: !remoteRes.ok && !isBrandNewSbAccount },
+          );
+          valid = true;
+          authProvider = 'supabase';
+          supabaseSession = sbCheck.session;
+        } else if (sbCheck.code === 'EMAIL_NOT_VERIFIED') {
           res.status(403).json({
             code: 'EMAIL_NOT_VERIFIED',
             error:
               'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
           });
           return;
+        } else if (sbCheck.code === 'ACCOUNT_BANNED') {
+          res.status(403).json({
+            error: 'Ce compte est temporairement restreint. Contactez l’administrateur.',
+          });
+          return;
+        } else if (sbCheck.code === 'RATE_LIMITED') {
+          res.status(429).json({
+            error: 'Trop de tentatives détectées. Patientez quelques minutes avant de réessayer.',
+          });
+          return;
         }
-        const nowIso = new Date().toISOString();
-        const sbConfigured = getSupabaseStatus().configured;
-        let remoteRes = sbConfigured
-          ? await fetchProfileFromSupabaseResult({ supabaseUid: sb.uid })
-          : { ok: false as const, transient: true as const };
-        if (sbConfigured && remoteRes.ok && !remoteRes.profile) {
-          remoteRes = await fetchProfileFromSupabaseResult({ email: cleanEmail });
-        }
-        const remoteProfile = remoteRes.ok ? remoteRes.profile : null;
-        const displayName = (
-          account?.name ||
-          remoteProfile?.display_name ||
-          sb.name ||
-          cleanEmail.split('@')[0] ||
-          'Utilisateur'
-        )
-          .trim()
-          .slice(0, 80);
-        const rawHandle = displayName
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .replace(/[^a-z0-9]+/g, '.')
-          .replace(/^\.+|\.+$/g, '');
-        const isBrandNewSbAccount = !account && !remoteProfile;
-        // Strictly honor authoritative Supabase profiles role/status; default brand new accounts to 'client'
-        account = account
-          ? {
-              ...account,
-              supabaseUid: account.supabaseUid || sb.uid,
-              emailVerified: true,
-              phone: account.phone || remoteProfile?.phone || sb.phone,
-              role: remoteProfile ? remoteProfile.role : account.role,
-              status: remoteProfile ? remoteProfile.status : account.status,
-              suspensionReason: remoteProfile
-                ? remoteProfile.suspension_reason || undefined
-                : account.suspensionReason,
-              updatedAt: nowIso,
-              lastActiveAt: nowIso,
-            }
-          : {
-              id: `user_sb_${crypto.createHash('sha256').update(sb.uid).digest('hex').slice(0, 12)}`,
-              supabaseUid: sb.uid,
-              name: displayName,
-              firstName: sb.firstName,
-              lastName: sb.lastName,
-              phone: remoteProfile?.phone || sb.phone,
-              handle: remoteProfile?.handle || `@${rawHandle || 'client'}`,
-              email: remoteProfile?.email || cleanEmail,
-              role: remoteProfile?.role || 'client',
-              status: remoteProfile?.status || 'active',
-              suspensionReason: remoteProfile?.suspension_reason || undefined,
-              passwordHash: '',
-              emailVerified: true,
-              createdAt: remoteProfile?.created_at || nowIso,
-              updatedAt: nowIso,
-              lastActiveAt: nowIso,
-            };
-        upsertAccount(account);
-        await upsertProfileInSupabase(
-          {
-            supabase_uid: sb.uid,
-            email: account.email,
-            display_name: account.name,
-            handle: account.handle,
-            phone: account.phone ?? null,
-            role: account.role,
-            status: account.status,
-            email_verified: true,
-            auth_provider: 'supabase',
-          },
-          { preserveExistingRole: !remoteRes.ok && !isBrandNewSbAccount },
-        );
-        valid = true;
-        authProvider = 'supabase';
-      } else if (sbCheck.code === 'EMAIL_NOT_VERIFIED') {
-        res.status(403).json({
-          code: 'EMAIL_NOT_VERIFIED',
-          error:
-            'Votre adresse e-mail n’est pas encore vérifiée. Ouvrez le lien de confirmation reçu par e-mail avant de vous connecter.',
-        });
-        return;
-      } else if (sbCheck.code === 'RATE_LIMITED') {
-        res.status(429).json({
-          error: 'Trop de tentatives détectées. Patientez quelques minutes avant de réessayer.',
-        });
-        return;
+      }
+
+      // 3. Fallback for local accounts only when Supabase Auth is not configured or has no match
+      if (!valid && account && account.passwordHash) {
+        valid = verifyPassword(cleanPass, account.passwordHash);
+        authProvider = 'local';
       }
     }
 
@@ -938,6 +1199,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       sessionId: session.id,
       expiresAt: session.expiresAt,
       isNewDevice,
+      ...(supabaseSession ? { supabaseSession } : {}),
       user: sanitizePublicAccount(account),
     });
   });

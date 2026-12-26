@@ -154,7 +154,6 @@ async function supabaseRequest(
 
 export interface SupabaseProfileRow {
   supabase_uid?: string | null;
-  firebase_uid?: string | null;
   email: string;
   display_name: string;
   handle?: string | null;
@@ -163,7 +162,7 @@ export interface SupabaseProfileRow {
   status: 'active' | 'suspended' | 'banned';
   email_verified?: boolean;
   suspension_reason?: string | null;
-  auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
+  auth_provider?: 'local' | 'supabase';
   created_at?: string;
   updated_at?: string;
   last_active_at?: string;
@@ -205,7 +204,7 @@ export async function fetchProfileFromSupabaseResult(query: {
 }): Promise<{ ok: true; profile: SupabaseProfileRow | null } | { ok: false; transient: true }> {
   if (!getSupabaseStatus().configured) return { ok: false, transient: true };
   const select =
-    'supabase_uid,firebase_uid,email,display_name,handle,phone,role,status,email_verified,suspension_reason,auth_provider,created_at,updated_at,last_active_at';
+    'supabase_uid,email,display_name,handle,phone,role,status,email_verified,suspension_reason,auth_provider,created_at,updated_at,last_active_at';
   let filter = '';
   if (query.supabaseUid && query.supabaseUid.trim()) {
     filter = `supabase_uid=eq.${encodeURIComponent(query.supabaseUid.trim())}`;
@@ -244,7 +243,6 @@ export async function fetchProfileFromSupabase(query: {
 
 export async function upsertProfileInSupabase(profile: {
   supabase_uid?: string | null;
-  firebase_uid?: string | null;
   email: string;
   display_name: string;
   handle?: string | null;
@@ -252,7 +250,7 @@ export async function upsertProfileInSupabase(profile: {
   role: 'client' | 'admin';
   status: 'active' | 'suspended' | 'banned';
   email_verified?: boolean;
-  auth_provider?: 'local' | 'supabase' | 'legacy_firebase';
+  auth_provider?: 'local' | 'supabase';
 }, options?: { preserveExistingRole?: boolean }): Promise<boolean> {
   // Always conflict on `email` (full UNIQUE constraint); idx_profiles_supabase_uid_unique is partial
   // and PostgREST/PostgreSQL rejects ON CONFLICT targeting partial unique indexes.
