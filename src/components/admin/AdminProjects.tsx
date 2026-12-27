@@ -591,19 +591,15 @@ function ProjectEditorModal({
 }) {
   const [tab, setTab] = useState<EditorTab>(initialTab);
   const [title, setTitle] = useState(initial?.title ?? '');
-  const [subtitle, setSubtitle] = useState(initial?.subtitle ?? 'Application web · React');
+  const [subtitle, setSubtitle] = useState(initial?.subtitle ?? '');
   const [type, setType] = useState<ProjectType>(initial?.type ?? 'application');
   const [category, setCategory] = useState<ProjectCategory>(initial?.category ?? 'Productivité');
   const [artworkKey, setArtworkKey] = useState<ArtworkKey>(initial?.artworkKey ?? 'gestionPwa');
   const [description, setDescription] = useState(initial?.description ?? '');
   const [objectives, setObjectives] = useState(initial?.objectives ?? '');
-  const [features, setFeatures] = useState<string[]>(
-    initial?.features ?? ['Design responsive', 'Performance optimisée', 'Interface intuitive'],
-  );
+  const [features, setFeatures] = useState<string[]>(initial?.features ?? []);
   const [newFeature, setNewFeature] = useState('');
-  const [techStackText, setTechStackText] = useState(
-    (initial?.techStack ?? ['React', 'TypeScript', 'Tailwind CSS']).join(', '),
-  );
+  const [techStackText, setTechStackText] = useState((initial?.techStack ?? []).join(', '));
   const [promptText, setPromptText] = useState(initial?.promptText ?? '');
   const [codeSnippet, setCodeSnippet] = useState(initial?.codeSnippet ?? '');
   const [hasDemo, setHasDemo] = useState(initial?.hasDemo ?? true);
@@ -987,24 +983,16 @@ function ProjectEditorModal({
     return {
       id: projectServerId ?? initial?.id,
       title: trimmedTitle,
-      subtitle: subtitle.trim() || (type === 'application' ? 'Application web' : 'Site web'),
+      subtitle: subtitle.trim(),
       type,
       category,
       artworkKey,
-      description: description.trim() || 'Projet numérique conçu par KING YVAN.',
-      objectives: objectives.trim() || 'Fournir une expérience moderne, rapide et sécurisée.',
-      features:
-        features.map((f) => f.trim()).filter(Boolean).length > 0
-          ? features.map((f) => f.trim()).filter(Boolean)
-          : ['Design responsive', 'Performance optimisée', 'Interface intuitive'],
-      techStack:
-        parsedTechStack.length > 0 ? parsedTechStack : ['React', 'TypeScript', 'Tailwind CSS'],
-      promptText:
-        promptText.trim() ||
-        `Conçois ${trimmedTitle || 'ce projet'} en thème sombre moderne (#080A09) avec accent vert (#20D65A).`,
-      codeSnippet:
-        codeSnippet.trim() ||
-        `export const app = { name: ${JSON.stringify(trimmedTitle || 'Projet')} };`,
+      description: description.trim(),
+      objectives: objectives.trim(),
+      features: features.map((f) => f.trim()).filter(Boolean),
+      techStack: parsedTechStack,
+      promptText: promptText.trim(),
+      codeSnippet: codeSnippet.trim(),
       hasDemo: effectiveHasDemo,
       demoType,
       demoUrl: serverBuild?.previewUrl ?? (demoUrl.trim() || undefined),
@@ -1804,34 +1792,36 @@ function ProjectEditorModal({
                 <span className="block text-xs font-semibold text-[#9BA59F] uppercase tracking-wider">
                   Fonctionnalités principales
                 </span>
-                <ul className="space-y-2">
-                  {features.map((feat, idx) => (
-                    <li
-                      key={`${feat}-${idx}`}
-                      className="flex items-center gap-2.5 rounded-xl bg-[#0B0F0C] border border-[#222C26] px-3 py-2 text-sm text-[#E4ECE6]"
-                    >
-                      <Check className="w-4 h-4 text-[#20D65A] shrink-0" />
-                      <input
-                        type="text"
-                        value={feat}
-                        onChange={(e) =>
-                          setFeatures((prev) =>
-                            prev.map((item, i) => (i === idx ? e.target.value : item)),
-                          )
-                        }
-                        className="flex-1 min-w-0 bg-transparent text-sm text-[#E4ECE6] outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setFeatures((prev) => prev.filter((_, i) => i !== idx))}
-                        className="p-1 text-[#6E7872] hover:text-[#F87171] transition-colors shrink-0"
-                        aria-label="Retirer cette fonctionnalité"
+                {features.length > 0 && (
+                  <ul className="space-y-2">
+                    {features.map((feat, idx) => (
+                      <li
+                        key={`${feat}-${idx}`}
+                        className="flex items-center gap-2.5 rounded-xl bg-[#0B0F0C] border border-[#222C26] px-3 py-2 text-sm text-[#E4ECE6]"
                       >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                        <Check className="w-4 h-4 text-[#20D65A] shrink-0" />
+                        <input
+                          type="text"
+                          value={feat}
+                          onChange={(e) =>
+                            setFeatures((prev) =>
+                              prev.map((item, i) => (i === idx ? e.target.value : item)),
+                            )
+                          }
+                          className="flex-1 min-w-0 bg-transparent text-sm text-[#E4ECE6] outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setFeatures((prev) => prev.filter((_, i) => i !== idx))}
+                          className="p-1 text-[#6E7872] hover:text-[#F87171] transition-colors shrink-0"
+                          aria-label="Retirer cette fonctionnalité"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <div className="flex items-center gap-2">
                   <input
                     type="text"

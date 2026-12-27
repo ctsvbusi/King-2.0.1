@@ -511,13 +511,91 @@ export function SourceCodeExplorer({
 
   const displayedLines = lines.slice(0, visibleLines);
 
+  const inferSnippetExt = (content: string): string => {
+    const trimmed = content.trim();
+    if (/^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) return '.html';
+    if (/^<svg[\s>]/i.test(trimmed)) return '.svg';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        JSON.parse(trimmed);
+        return '.json';
+      } catch {
+        // fallback below
+      }
+    }
+    if (/\b(?:import|export)\s+/.test(trimmed)) return /\.tsx?|React|jsx|<[A-Z]/.test(trimmed) ? '.tsx' : '.ts';
+    if (/^[.#]?[a-z0-9_-]+\s*\{[\s\S]*\}/i.test(trimmed)) return '.css';
+    return '.txt';
+  };
+
+  const triggerTextDownload = (text: string, fileName: string) => {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = objectUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    }
+  };
+
+  const handleDownloadActiveFile = () => {
+    const text = activeContent?.content ?? fallbackSnippet ?? '';
+    if (!text) return;
+    if (activeEntry?.name) {
+      triggerTextDownload(text, activeEntry.name);
+      return;
+    }
+    const baseName =
+      projectTitle
+        .replace(/[^\w\- ]+/g, '')
+        .trim()
+        .replace(/\s+/g, '-')
+        .slice(0, 64) || 'code';
+    triggerTextDownload(text, `${baseName}${inferSnippetExt(text)}`);
+  };
+
   const handleCopy = () => {
     const text = activeContent?.content ?? fallbackSnippet ?? '';
     if (!text) return;
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+
+    const markCopied = () => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    };
+
+    const legacyCopy = () => {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (ok) markCopied();
+      } catch {
+        // ignore clipboard denial
+      }
+    };
+
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(markCopied).catch(legacyCopy);
+    } else {
+      legacyCopy();
+    }
   };
+
+  const canDownloadContent =
+    (manifest?.allowDownload ?? allowDownload) || accessOptions?.userRole === 'admin';
 
   const handleDownloadZip = async () => {
     setDownloading(true);
@@ -607,18 +685,30 @@ export function SourceCodeExplorer({
     if (isNotFound && fallbackSnippet) {
       return (
         <div className="space-y-3">
-          <div className="rounded-xl bg-[#101713] border border-[#243028] px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs text-[#9BA59F]">
-            <span>
+          <div className="rounded-xl bg-[#101713] border border-[#243028] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs text-[#9BA59F]">
+            <span className="min-w-0">
               Explorateur complet disponible après import d’une archive ZIP. Extrait enregistré affiché ci-dessous.
             </span>
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#18201B] border border-[#26312B] text-white hover:border-[#20D65A] shrink-0"
-            >
-              {copied ? <Check className="w-3.5 h-3.5 text-[#20D65A]" /> : <Copy className="w-3.5 h-3.5" />}
-              {copied ? 'Copié' : 'Copier'}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18201B] border border-[#26312B] text-white hover:border-[#20D65A] transition-colors"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-[#20D65A]" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Copié' : 'Copier'}
+              </button>
+              {canDownloadContent && (
+                <button
+                  type="button"
+                  onClick={handleDownloadActiveFile}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#16201A] border border-[#2A3A30] text-white hover:border-[#20D65A] transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#20D65A]" />
+                  Télécharger
+                </button>
+              )}
+            </div>
           </div>
           <div className="rounded-2xl bg-[#080B09] border border-[#222C26] p-4 overflow-x-auto">
             <pre className="font-mono text-xs text-[#86EFAC] leading-relaxed whitespace-pre">
@@ -801,18 +891,30 @@ export function SourceCodeExplorer({
                 {activePath.split('/').join(' › ')}
               </span>
               {activeContent?.content !== null && activeContent?.content !== undefined && (
-                <button
-                  type="button"
-                  onClick={handleCopy}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151D18] border border-[#253029] hover:border-[#20D65A] text-[10.5px] text-[#D7E8DC] shrink-0"
-                >
-                  {copied ? (
-                    <Check className="w-3 h-3 text-[#20D65A]" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#151D18] border border-[#253029] hover:border-[#20D65A] text-[10.5px] text-[#D7E8DC]"
+                  >
+                    {copied ? (
+                      <Check className="w-3 h-3 text-[#20D65A]" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {copied ? 'Copié' : 'Copier'}
+                  </button>
+                  {canDownloadContent && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadActiveFile}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#16201A] border border-[#2A3A30] hover:border-[#20D65A] text-[10.5px] text-[#D7E8DC]"
+                    >
+                      <Download className="w-3 h-3 text-[#20D65A]" />
+                      Télécharger
+                    </button>
                   )}
-                  {copied ? 'Copié' : 'Copier'}
-                </button>
+                </div>
               )}
             </div>
           )}
