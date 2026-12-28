@@ -529,7 +529,13 @@ export function AdminProjects({
               void deletePreview(deleteTarget.importedFile.id);
             }
             if (deleteTarget.buildId) {
-              void deleteBuildOnServer(deleteTarget.buildId);
+              void deleteBuildOnServer(deleteTarget.buildId).catch((err) => {
+                onToast(
+                  err instanceof Error
+                    ? `Suppression serveur partielle : ${err.message}`
+                    : 'Impossible de supprimer complètement le build sur le serveur.',
+                );
+              });
             }
             onDeleteProject(deleteTarget.id);
             onToast('Projet supprimé.');

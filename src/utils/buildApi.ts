@@ -207,6 +207,17 @@ export interface ServerDiagnostics {
     publishedProjects: number;
     totalBytes: number;
     warning: string | null;
+    archivesBucket?: string;
+    buildsBucket?: string;
+    storageChecks?: {
+      archivesBucketOk: boolean;
+      archivesBucketCode?: string;
+      buildsBucketOk: boolean;
+      buildsBucketCode?: string;
+      tables: Record<string, { ok: boolean; code?: string }>;
+    };
+    planSizeLimitNote?: string;
+    callbackUrlWarning?: string | null;
   };
   lastServerError: ServerErrorRecord | null;
   latestBuild: {
@@ -421,9 +432,194 @@ async function readApiResponse<T>(
 
 const CHUNKED_UPLOAD_THRESHOLD_BYTES = Math.floor(3.5 * 1024 * 1024);
 const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
+const RESUME_KEY_PREFIX = 'djassa:upload-resume:';
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getResumeStorageKey(file: File): string {
+  return `${RESUME_KEY_PREFIX}${encodeURIComponent(file.name)}:${file.size}:${file.lastModified}`;
+}
+
+function loadSavedUploadId(file: File): string | null {
+  try {
+    return window.sessionStorage.getItem(getResumeStorageKey(file));
+  } catch {
+    return null;
+  }
+}
+
+function saveUploadIdForResume(file: File, uploadId: string): void {
+  try {
+    window.sessionStorage.setItem(getResumeStorageKey(file), uploadId);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearSavedUploadId(file: File): void {
+  try {
+    window.sessionStorage.removeItem(getResumeStorageKey(file));
+  } catch {
+    // ignore
+  }
+}
+
+function encodeBase64Utf8(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+async function computeFileSha256Hex(file: File): Promise<string | undefined> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return undefined;
+  if (file.size > 68 * 1024 * 1024) return undefined;
+  try {
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    const arr = new Uint8Array(digest);
+    return Array.from(arr)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return undefined;
+  }
+}
+
+interface DirectUploadInitResponse {
+  directUploadAvailable: boolean;
+  uploadId?: string;
+  buildId?: string;
+  bucket?: string;
+  objectKey?: string;
+  signedUrl?: string;
+  token?: string;
+  tusEndpoint?: string;
+  tusChunkSize?: number;
+  useTus?: boolean;
+}
+
+async function uploadFileTusDirect(
+  file: File,
+  init: Required<Pick<DirectUploadInitResponse, 'bucket' | 'objectKey' | 'token' | 'tusEndpoint'>> & {
+    tusChunkSize?: number;
+  },
+  onProgress?: (percent: number, sentBytes: number, totalBytes: number) => void,
+): Promise<void> {
+  const chunkSize = init.tusChunkSize && init.tusChunkSize > 0 ? init.tusChunkSize : 6 * 1024 * 1024;
+  const metadata = [
+    `bucketName ${encodeBase64Utf8(init.bucket)}`,
+    `objectName ${encodeBase64Utf8(init.objectKey)}`,
+    `contentType ${encodeBase64Utf8('application/zip')}`,
+    `cacheControl ${encodeBase64Utf8('3600')}`,
+  ].join(',');
+
+  const createRes = await fetch(init.tusEndpoint, {
+    method: 'POST',
+    headers: {
+      'Tus-Resumable': '1.0.0',
+      'Upload-Length': String(file.size),
+      'Upload-Metadata': metadata,
+      'x-signature': init.token,
+      'x-upsert': 'true',
+    },
+  });
+  if (!createRes.ok) {
+    const txt = await createRes.text().catch(() => '');
+    throw new BuildApiError(
+      createRes.status === 413
+        ? 'Fichier refusé par Supabase Storage (limite globale 50 Mo sur plan Free ; plan Pro requis pour 50–65 Mo).'
+        : `Initialisation TUS refusée par Supabase Storage (HTTP ${createRes.status})${txt ? ` : ${txt.slice(0, 120)}` : ''}.`,
+      createRes.status,
+      createRes.status === 413 ? 'archive_too_large' : 'storage_error',
+      'storage',
+    );
+  }
+  const location = createRes.headers.get('location') || '';
+  if (!location) {
+    throw new BuildApiError('Réponse TUS incomplète (en-tête Location manquant).', createRes.status, 'storage_error', 'storage');
+  }
+  const uploadUrl = /^https?:\/\//i.test(location)
+    ? location
+    : new URL(location, init.tusEndpoint).toString();
+
+  let offset = 0;
+  const retryDelays = [500, 1500, 3000];
+  while (offset < file.size) {
+    const end = Math.min(file.size, offset + chunkSize);
+    const slice = file.slice(offset, end);
+    let ok = false;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+      try {
+        const patchRes = await fetch(uploadUrl, {
+          method: 'PATCH',
+          headers: {
+            'Tus-Resumable': '1.0.0',
+            'Upload-Offset': String(offset),
+            'Content-Type': 'application/offset+octet-stream',
+            'x-signature': init.token,
+            'x-upsert': 'true',
+          },
+          body: slice,
+        });
+        if (patchRes.ok) {
+          const nextHdr = patchRes.headers.get('upload-offset');
+          const parsed = nextHdr ? Number(nextHdr) : end;
+          offset = Number.isFinite(parsed) && parsed >= offset ? parsed : end;
+          ok = true;
+          break;
+        }
+        if (patchRes.status === 409 && attempt < retryDelays.length) {
+          const headRes = await fetch(uploadUrl, {
+            method: 'HEAD',
+            headers: {
+              'Tus-Resumable': '1.0.0',
+              'x-signature': init.token,
+            },
+          }).catch(() => null);
+          const srvOffset = headRes?.headers.get('upload-offset');
+          if (srvOffset && Number.isFinite(Number(srvOffset))) {
+            offset = Number(srvOffset);
+            ok = true;
+            break;
+          }
+        }
+        const retryable = patchRes.status === 429 || patchRes.status >= 500;
+        if (retryable && attempt < retryDelays.length) {
+          await sleepMs(retryDelays[attempt]);
+          continue;
+        }
+        throw new BuildApiError(
+          patchRes.status === 413
+            ? 'Fichier refusé par Supabase Storage (limite globale 50 Mo sur plan Free ; plan Pro requis pour 50–65 Mo).'
+            : `Échec du segment TUS à ${Math.round((offset / file.size) * 100)} % (HTTP ${patchRes.status}).`,
+          patchRes.status,
+          patchRes.status === 413 ? 'archive_too_large' : 'storage_error',
+          'storage',
+        );
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof BuildApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+          throw err;
+        }
+        if (attempt < retryDelays.length) {
+          await sleepMs(retryDelays[attempt]);
+          continue;
+        }
+      }
+    }
+    if (!ok) {
+      throw lastErr instanceof Error
+        ? lastErr
+        : new BuildApiError('Connexion interrompue pendant l’envoi TUS vers Supabase Storage.', 0, 'network_error', 'client');
+    }
+    onProgress?.(Math.min(99, Math.round((offset / file.size) * 100)), offset, file.size);
+  }
 }
 
 export async function uploadArchiveForBuild(
@@ -435,44 +631,190 @@ export async function uploadArchiveForBuild(
     onProgress?: (percent: number, sentBytes: number, totalBytes: number) => void;
   } = {},
 ): Promise<ServerBuildRecord> {
+  const expectedSha256 = await computeFileSha256Hex(file);
+
   if (file.size > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
-    const totalChunks = Math.ceil(file.size / DEFAULT_CHUNK_SIZE_BYTES);
-    let initRes: Response;
+    // 1. Try direct browser-to-Supabase signed/TUS upload (bypasses Vercel 4.5 MB body & 30 s assembly timeout)
+    let directTried = false;
     try {
-      initRes = await fetch('/api/builds/upload/init', {
+      const directInitRes = await fetch('/api/builds/upload/direct-init', {
         method: 'POST',
         credentials: 'same-origin',
         headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           fileName: file.name,
           totalSize: file.size,
-          totalChunks,
+          expectedSha256,
           projectId: options.projectId,
           projectTitle: options.projectTitle,
           allowStaticWithoutPackageJson: options.allowStaticWithoutPackageJson,
         }),
       });
-    } catch (err) {
-      throw new BuildApiError(
-        `Connexion impossible au serveur KING lors de l’initialisation (${err instanceof Error ? err.message : 'erreur réseau'}).`,
-        0,
-        'network_error',
-        'client',
-      );
+      if (directInitRes.ok) {
+        const direct = (await directInitRes.json()) as DirectUploadInitResponse;
+        if (direct.directUploadAvailable && direct.uploadId && direct.signedUrl) {
+          directTried = true;
+          options.onProgress?.(1, 0, file.size);
+          let directUploaded = false;
+          if (direct.useTus && direct.token && direct.tusEndpoint && direct.bucket && direct.objectKey) {
+            try {
+              await uploadFileTusDirect(
+                file,
+                {
+                  bucket: direct.bucket,
+                  objectKey: direct.objectKey,
+                  token: direct.token,
+                  tusEndpoint: direct.tusEndpoint,
+                  tusChunkSize: direct.tusChunkSize,
+                },
+                options.onProgress,
+              );
+              directUploaded = true;
+            } catch (tusErr) {
+              // Surface explicit 4xx config/size errors instead of masking them
+              if (tusErr instanceof BuildApiError && (tusErr.status === 413 || tusErr.status === 415 || tusErr.status === 403 || tusErr.status === 404)) {
+                throw tusErr;
+              }
+              // Otherwise fall through to resumable 2 MB chunked proxy upload
+            }
+          } else {
+            const putRes = await fetch(direct.signedUrl, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/zip',
+                'x-upsert': 'true',
+              },
+              body: file,
+            }).catch(() => null);
+            if (putRes?.ok) {
+              options.onProgress?.(98, file.size, file.size);
+              directUploaded = true;
+            } else if (putRes && (putRes.status === 413 || putRes.status === 415)) {
+              throw new BuildApiError(
+                putRes.status === 413
+                  ? 'Fichier refusé par Supabase Storage (limite globale 50 Mo sur plan Free ; plan Pro requis pour 50–65 Mo).'
+                  : 'Type MIME refusé par le bucket Supabase Storage (exécutez la migration 007).',
+                putRes.status,
+                putRes.status === 413 ? 'archive_too_large' : 'storage_error',
+                'storage',
+              );
+            }
+          }
+
+          if (directUploaded) {
+            const completeRes = await fetch('/api/builds/upload/direct-complete', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ uploadId: direct.uploadId, sha256: expectedSha256 }),
+            });
+            const record = await readApiResponse<ServerBuildRecord>(
+              completeRes,
+              'Erreur lors de la vérification finale de l’archive',
+              'storage_error',
+            );
+            clearSavedUploadId(file);
+            options.onProgress?.(100, file.size, file.size);
+            return record;
+          }
+        }
+      } else if (!directTried && (directInitRes.status === 413 || directInitRes.status === 401 || directInitRes.status === 403)) {
+        await readApiResponse(directInitRes, 'Impossible d’initialiser l’envoi de l’archive', 'storage_error');
+      }
+    } catch (directErr) {
+      if (directErr instanceof BuildApiError && directErr.status >= 400 && directErr.status < 500 && directErr.status !== 404 && directErr.status !== 408 && directErr.status !== 429) {
+        throw directErr;
+      }
+      // Fallback transparently to resumable 2 MB chunked proxy upload
     }
 
-    const session = await readApiResponse<{
-      uploadId: string;
-      chunkSize: number;
-      totalChunks: number;
-    }>(initRes, 'Impossible d’initialiser l’envoi de l’archive', 'invalid_archive');
+    // 2. Resumable 2 MB chunked proxy upload (works across Vercel 4.5 MB limit & recovers after network drops)
+    let uploadId: string | null = loadSavedUploadId(file);
+    let chunkSize = DEFAULT_CHUNK_SIZE_BYTES;
+    let receivedSet = new Set<number>();
 
-    const chunkSize = session.chunkSize > 0 ? session.chunkSize : DEFAULT_CHUNK_SIZE_BYTES;
+    if (uploadId) {
+      try {
+        const statusRes = await fetch(`/api/builds/upload/${encodeURIComponent(uploadId)}`, {
+          credentials: 'same-origin',
+          headers: getApiAuthHeaders(),
+        });
+        if (statusRes.ok) {
+          const status = (await statusRes.json()) as {
+            uploadId: string;
+            chunkSize: number;
+            receivedChunkIndices?: number[];
+            totalSize: number;
+          };
+          if (status.totalSize === file.size) {
+            chunkSize = status.chunkSize > 0 ? status.chunkSize : DEFAULT_CHUNK_SIZE_BYTES;
+            receivedSet = new Set(status.receivedChunkIndices || []);
+          } else {
+            uploadId = null;
+            clearSavedUploadId(file);
+          }
+        } else {
+          uploadId = null;
+          clearSavedUploadId(file);
+        }
+      } catch {
+        uploadId = null;
+      }
+    }
+
+    if (!uploadId) {
+      const totalChunks = Math.ceil(file.size / DEFAULT_CHUNK_SIZE_BYTES);
+      let initRes: Response;
+      try {
+        initRes = await fetch('/api/builds/upload/init', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: getApiAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            fileName: file.name,
+            totalSize: file.size,
+            totalChunks,
+            expectedSha256,
+            projectId: options.projectId,
+            projectTitle: options.projectTitle,
+            allowStaticWithoutPackageJson: options.allowStaticWithoutPackageJson,
+          }),
+        });
+      } catch (err) {
+        throw new BuildApiError(
+          `Connexion impossible au serveur KING lors de l’initialisation (${err instanceof Error ? err.message : 'erreur réseau'}).`,
+          0,
+          'network_error',
+          'client',
+        );
+      }
+
+      const session = await readApiResponse<{
+        uploadId: string;
+        chunkSize: number;
+        totalChunks: number;
+      }>(initRes, 'Impossible d’initialiser l’envoi de l’archive', 'invalid_archive');
+
+      uploadId = session.uploadId;
+      chunkSize = session.chunkSize > 0 ? session.chunkSize : DEFAULT_CHUNK_SIZE_BYTES;
+      saveUploadIdForResume(file, uploadId);
+    }
+
     const actualTotalChunks = Math.ceil(file.size / chunkSize);
     let sentBytes = 0;
+    for (let idx = 0; idx < actualTotalChunks; idx += 1) {
+      if (receivedSet.has(idx)) {
+        const start = idx * chunkSize;
+        sentBytes += Math.min(file.size, start + chunkSize) - start;
+      }
+    }
+    if (sentBytes > 0) {
+      options.onProgress?.(Math.min(99, Math.round((sentBytes / file.size) * 100)), sentBytes, file.size);
+    }
 
     try {
       for (let idx = 0; idx < actualTotalChunks; idx += 1) {
+        if (receivedSet.has(idx)) continue;
         const start = idx * chunkSize;
         const end = Math.min(file.size, start + chunkSize);
         const slice = file.slice(start, end);
@@ -483,7 +825,7 @@ export async function uploadArchiveForBuild(
         for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
           try {
             const chunkRes = await fetch(
-              `/api/builds/upload/${encodeURIComponent(session.uploadId)}/chunk/${idx}`,
+              `/api/builds/upload/${encodeURIComponent(uploadId)}/chunk/${idx}`,
               {
                 method: 'PUT',
                 credentials: 'same-origin',
@@ -500,7 +842,7 @@ export async function uploadArchiveForBuild(
             await readApiResponse(
               chunkRes,
               `Erreur lors de l’envoi du segment ${idx + 1}/${actualTotalChunks}`,
-              'invalid_archive',
+              'storage_error',
             );
             chunkUploaded = true;
             break;
@@ -524,12 +866,12 @@ export async function uploadArchiveForBuild(
           );
         }
 
-        sentBytes = end;
+        sentBytes += end - start;
         options.onProgress?.(Math.min(99, Math.round((sentBytes / file.size) * 100)), sentBytes, file.size);
       }
 
       const completeRes = await fetch(
-        `/api/builds/upload/${encodeURIComponent(session.uploadId)}/complete`,
+        `/api/builds/upload/${encodeURIComponent(uploadId)}/complete`,
         {
           method: 'POST',
           credentials: 'same-origin',
@@ -539,48 +881,73 @@ export async function uploadArchiveForBuild(
       const record = await readApiResponse<ServerBuildRecord>(
         completeRes,
         'Erreur lors de l’assemblage final de l’archive',
-        'invalid_archive',
+        'storage_error',
       );
+      clearSavedUploadId(file);
       options.onProgress?.(100, file.size, file.size);
       return record;
     } catch (err) {
-      // Best-effort server cleanup of partial upload session
-      void fetch(`/api/builds/upload/${encodeURIComponent(session.uploadId)}`, {
-        method: 'DELETE',
-        credentials: 'same-origin',
-        headers: getApiAuthHeaders(),
-      }).catch(() => {});
+      // Only wipe the server session on explicit invalid-archive rejection (HTTP 400).
+      // Preserve uploaded chunks on network/storage failures so retrying resumes cleanly!
+      if (err instanceof BuildApiError && err.status === 400 && err.errorCode === 'invalid_archive') {
+        clearSavedUploadId(file);
+        void fetch(`/api/builds/upload/${encodeURIComponent(uploadId)}`, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: getApiAuthHeaders(),
+        }).catch(() => {});
+      }
       throw err;
     }
   }
 
-  let res: Response;
-  try {
-    res = await fetch('/api/builds/upload', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: getApiAuthHeaders({
-        'Content-Type': 'application/zip',
-        'X-File-Name': encodeURIComponent(file.name),
-        ...(options.projectId ? { 'X-Project-Id': options.projectId } : {}),
-        ...(options.projectTitle ? { 'X-Project-Title': encodeURIComponent(options.projectTitle) } : {}),
-        ...(options.allowStaticWithoutPackageJson ? { 'X-Allow-Static': '1' } : {}),
-      }),
-      body: file,
-    });
-  } catch (err) {
-    throw new BuildApiError(
-      `Connexion impossible au serveur KING lors de l’envoi (${err instanceof Error ? err.message : 'erreur réseau'}).`,
-      0,
-      'network_error',
-      'client',
-    );
+  // 3. Raw upload for small archives (<= 3.5 MB) with progress + transient retry
+  options.onProgress?.(10, 0, file.size);
+  let lastRawErr: unknown = null;
+  const rawRetryDelays = [500, 1500];
+  for (let attempt = 0; attempt <= rawRetryDelays.length; attempt += 1) {
+    try {
+      const res = await fetch('/api/builds/upload', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: getApiAuthHeaders({
+          'Content-Type': 'application/zip',
+          'X-File-Name': encodeURIComponent(file.name),
+          ...(options.projectId ? { 'X-Project-Id': options.projectId } : {}),
+          ...(options.projectTitle ? { 'X-Project-Title': encodeURIComponent(options.projectTitle) } : {}),
+          ...(options.allowStaticWithoutPackageJson ? { 'X-Allow-Static': '1' } : {}),
+        }),
+        body: file,
+      });
+      const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+      if (!res.ok && retryable && attempt < rawRetryDelays.length) {
+        await sleepMs(rawRetryDelays[attempt]);
+        continue;
+      }
+      const record = await readApiResponse<ServerBuildRecord>(
+        res,
+        'Erreur serveur lors de l’envoi de l’archive',
+        'storage_error',
+      );
+      options.onProgress?.(100, file.size, file.size);
+      return record;
+    } catch (err) {
+      lastRawErr = err;
+      if (err instanceof BuildApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+        throw err;
+      }
+      if (attempt < rawRetryDelays.length) {
+        await sleepMs(rawRetryDelays[attempt]);
+        continue;
+      }
+    }
   }
-
-  return readApiResponse<ServerBuildRecord>(
-    res,
-    'Erreur serveur lors de l’envoi de l’archive',
-    'invalid_archive',
+  if (lastRawErr instanceof BuildApiError) throw lastRawErr;
+  throw new BuildApiError(
+    `Connexion impossible au serveur KING lors de l’envoi (${lastRawErr instanceof Error ? lastRawErr.message : 'erreur réseau'}).`,
+    0,
+    'network_error',
+    'client',
   );
 }
 
@@ -653,8 +1020,11 @@ export async function fetchBuildRecord(buildId: string): Promise<ServerBuildReco
 export async function fetchBuildsList(projectId?: string): Promise<ServerBuildRecord[]> {
   const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : '';
   const res = await fetch(`/api/builds${qs}`, { headers: getApiAuthHeaders(), credentials: 'same-origin' });
-  if (!res.ok) return [];
-  return (await res.json()) as ServerBuildRecord[];
+  return readApiResponse<ServerBuildRecord[]>(
+    res,
+    'Impossible de charger la liste des compilations',
+    'server_error',
+  );
 }
 
 export async function publishBuildOnServer(
@@ -712,11 +1082,14 @@ export async function unpublishBuildOnServer(buildId: string): Promise<ServerBui
 }
 
 export async function deleteBuildOnServer(buildId: string): Promise<void> {
-  await fetch(`/api/builds/${encodeURIComponent(buildId)}`, {
+  const res = await fetch(`/api/builds/${encodeURIComponent(buildId)}`, {
     method: 'DELETE',
     credentials: 'same-origin',
     headers: getApiAuthHeaders(),
   });
+  if (!res.ok) {
+    await readApiResponse(res, 'Impossible de supprimer cette compilation sur le serveur', 'server_error');
+  }
 }
 
 export async function fetchSharedProjects(): Promise<SharedProjectSnapshot[]> {

@@ -1,15 +1,24 @@
 -- =============================================================================
 -- DJASSA — Migration 007 : Persistance durable du moteur (Vercel Serverless)
 -- =============================================================================
--- Cette migration ajoute les tables techniques nécessaires au fonctionnement
--- durable des uploads segmentés (jusqu'à 65 Mo), des builds, de la file
--- d'attente et des projets partagés sur Vercel Serverless.
+-- Cette migration est AUTONOME et IDEMPOTENTE :
+--   1. Crée les 4 tables techniques RLS-verrouillées pour les sessions d'upload
+--      (reprise sur coupure + upload direct signé/TUS jusqu'à 65 Mo), les builds,
+--      la file d'attente et les projets partagés.
+--   2. Crée ou met à jour les 2 buckets Supabase Storage STRICTEMENT PRIVÉS
+--      (`klipora-project-archives` et `klipora-builds`) même si la migration 002
+--      n'a pas encore été exécutée.
+--
+-- IMPORTANT — LIMITE SUPABASE PLAN FREE vs PRO :
+--   Le champ `file_size_limit = 68157440` (65 MiB) règle la limite du bucket.
+--   Sur le plan Supabase Free, la limite GLOBALE de la plateforme est plafonnée
+--   à 50 Mo par fichier : pour importer des archives de 50 à 65 Mo, un plan
+--   Supabase Pro (avec limite globale >= 65 Mo dans Storage -> Settings) est requis.
 --
 -- SÉCURITÉ :
--- - RLS activé sur chaque table, sans aucune policy anon/authenticated.
--- - Accès EXCLUSIVEMENT via le backend serveur (SUPABASE_SERVICE_ROLE_KEY).
--- - Idempotente : ne modifie ni auth.users, ni public.profiles, ni les données
---   existantes.
+--   - RLS activé sur chaque table, sans aucune policy anon/authenticated.
+--   - Accès EXCLUSIVEMENT via le backend serveur (SUPABASE_SERVICE_ROLE_KEY).
+--   - Ne modifie ni auth.users, ni public.profiles, ni aucune donnée existante.
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS public.djassa_upload_sessions (
@@ -84,20 +93,33 @@ REVOKE ALL ON TABLE public.djassa_builds FROM anon, authenticated;
 REVOKE ALL ON TABLE public.djassa_build_jobs FROM anon, authenticated;
 REVOKE ALL ON TABLE public.djassa_projects FROM anon, authenticated;
 
--- Assouplir les MIME types autorisés sur les buckets strictement PRIVÉS
--- (klipora-project-archives reçoit aussi les segments binaires application/octet-stream ;
---  klipora-builds héberge tous les assets web compilés : wasm, woff2, glb, js, map, etc.).
--- La validation de sécurité réelle (magic bytes ZIP, confinement, rôle) est faite côté serveur.
-UPDATE storage.buckets
-SET
-  public = false,
-  file_size_limit = 68157440,
-  allowed_mime_types = ARRAY['application/zip', 'application/x-zip-compressed', 'application/octet-stream']
-WHERE id = 'klipora-project-archives';
+GRANT ALL ON TABLE public.djassa_upload_sessions TO service_role;
+GRANT ALL ON TABLE public.djassa_builds TO service_role;
+GRANT ALL ON TABLE public.djassa_build_jobs TO service_role;
+GRANT ALL ON TABLE public.djassa_projects TO service_role;
 
-UPDATE storage.buckets
-SET
+-- Création / mise à jour idempotente des deux buckets strictement PRIVÉS
+-- (`klipora-project-archives` reçoit les archives ZIP et segments binaires
+--  `application/octet-stream` ; `klipora-builds` héberge tous les assets web
+--  compilés : js, css, wasm, woff2, glb, map, etc.).
+-- La validation réelle (magic bytes ZIP, taille, chemin, rôle) est faite côté serveur.
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES
+  (
+    'klipora-project-archives',
+    'klipora-project-archives',
+    false,
+    68157440, -- 65 MiB (attention : plafonné à 50 Mo sur Supabase Free)
+    ARRAY['application/zip', 'application/x-zip-compressed', 'application/octet-stream']
+  ),
+  (
+    'klipora-builds',
+    'klipora-builds',
+    false,
+    68157440, -- 65 MiB
+    NULL
+  )
+ON CONFLICT (id) DO UPDATE SET
   public = false,
-  file_size_limit = 68157440,
-  allowed_mime_types = NULL
-WHERE id = 'klipora-builds';
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;

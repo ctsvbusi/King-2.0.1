@@ -74,12 +74,14 @@ import {
   buildSourceArchiveStorageKey,
   buildSourceFilesStoragePrefix,
   buildSourceManifestStorageKey,
+  checkDurableHealth,
   chunkSessionPrefix,
   chunkStorageKey,
   createSignedStorageUrl,
-  deleteBuildDb,
-  deleteQueueJobDb,
-  deleteSharedProjectDb,
+  createSignedUploadUrlDetailed,
+  deleteBuildDbDetailed,
+  deleteQueueJobDbDetailed,
+  deleteSharedProjectDbDetailed,
   deleteStorageObjects,
   deleteStoragePrefix,
   deleteUploadSessionDb,
@@ -99,15 +101,20 @@ import {
   listQueueJobsDb,
   listSharedProjectsDb,
   queuedArchiveStorageKey,
+  TUS_CHUNK_BYTES,
+  TUS_THRESHOLD_BYTES,
   uploadDirectoryToStorage,
-  uploadStorageObject,
-  upsertBuildDb,
-  upsertQueueJobDb,
-  upsertSharedProjectDb,
-  upsertUploadSessionDb,
+  uploadStorageFileTus,
+  uploadStorageObjectDetailed,
+  upsertBuildDbDetailed,
+  upsertQueueJobDbDetailed,
+  upsertSharedProjectDbDetailed,
+  upsertUploadSessionDbDetailed,
   validateExternalWorkerUrl,
+  verifyStorageObjectIntegrity,
   verifyWorkerBearerToken,
   type DurableUploadSession,
+  type StorageOpResult,
 } from './durableStorage.ts';
 
 const MAX_SOURCE_TEXT_BYTES = 1024 * 1024; // 1 MB text read ceiling for source viewer
@@ -124,6 +131,56 @@ const MAX_BUILD_ATTEMPTS = 3;
 const WORKER_SCRIPT = path.resolve(process.cwd(), 'server', 'buildWorker.ts');
 const MAX_INLINE_CSS_ASSET_BYTES = 2 * 1024 * 1024;
 const MAX_INLINE_TOTAL_BYTES = 24 * 1024 * 1024;
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+
+function resolveStaleExternalJobMs(): number {
+  const raw = Number(process.env.STALE_BUILD_TIMEOUT_MS || '');
+  if (Number.isFinite(raw) && raw >= 60_000 && raw <= 60 * 60_000) {
+    return Math.round(raw);
+  }
+  return 12 * 60_000; // 12 min default ceiling before marking stuck external job failed
+}
+
+class PersistenceError extends Error {
+  status: number;
+  storageCode: string;
+  constructor(message: string, storageCode = 'db_error', status = 503) {
+    super(message);
+    this.name = 'PersistenceError';
+    this.storageCode = storageCode;
+    this.status = status;
+  }
+}
+
+function mapStorageOpToHttpStatus(op: StorageOpResult): number {
+  if (op.code === 'file_too_large') return 413;
+  if (op.code === 'mime_type_not_allowed') return 415;
+  if (op.code === 'invalid_archive' || op.code === 'invalid_key') return 400;
+  if (op.code === 'bucket_not_found' || op.code === 'table_missing') return 503;
+  if (op.code === 'unauthorized_or_bad_key' || op.code === 'rls_or_permission_denied') return 502;
+  if (op.code === 'timeout') return 504;
+  return 502;
+}
+
+function sendRouteError(res: Response, err: unknown, fallback = 'Erreur serveur inattendue.'): void {
+  if (res.headersSent) return;
+  if (err instanceof PersistenceError) {
+    res.status(err.status).json({
+      errorCode: 'storage_error',
+      errorOrigin: 'storage',
+      storageErrorCode: err.storageCode,
+      error: err.message,
+    });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : fallback;
+  recordServerError('platform-route', msg);
+  res.status(500).json({
+    errorCode: 'server_error',
+    errorOrigin: 'server',
+    error: process.env.NODE_ENV === 'production' ? fallback : msg,
+  });
+}
 
 export interface PlatformController {
   dispatchQueue: () => void;
@@ -1042,18 +1099,28 @@ function buildInlinePreviewHtml(
   };
 }
 
-function resolvePublicCallbackUrl(req: Request, buildId: string): string | null {
+function resolvePublicCallbackUrl(req: Request, buildId: string): {
+  url: string | null;
+  warning: string | null;
+} {
   const configuredAppUrl = (process.env.APP_URL || '').trim();
+  const vercelUrl = (process.env.VERCEL_URL || '').trim();
   const baseCandidate =
     configuredAppUrl ||
-    (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '') ||
+    (vercelUrl ? `https://${vercelUrl}` : '') ||
     `${req.protocol}://${req.get('host') || ''}`;
-  if (!baseCandidate || !/^https?:\/\//i.test(baseCandidate)) return null;
+  if (!baseCandidate || !/^https?:\/\//i.test(baseCandidate)) {
+    return { url: null, warning: 'URL publique APP_URL absente pour le callback worker.' };
+  }
+  const warning =
+    !configuredAppUrl && vercelUrl
+      ? 'APP_URL non configuré : le callback utilise VERCEL_URL (qui peut être bloqué si Vercel Deployment Protection est activé).'
+      : null;
   try {
     const u = new URL(`/api/internal/builds/${encodeURIComponent(buildId)}/callback`, baseCandidate);
-    return u.toString();
+    return { url: u.toString(), warning };
   } catch {
-    return null;
+    return { url: null, warning: 'URL de callback invalide.' };
   }
 }
 
@@ -1201,10 +1268,15 @@ export function registerPlatformApp(
   }
 
   async function persistBuild(record: BuildRecord): Promise<BuildRecord> {
-    try { saveBuild(record); } catch { /* ignore local cache failure */ }
     if (isDurableStorageConfigured()) {
-      await upsertBuildDb(record);
+      const dbRes = await upsertBuildDbDetailed(record);
+      if (!dbRes.ok) {
+        const msg = dbRes.message || 'Échec de sauvegarde du build dans Supabase PostgreSQL.';
+        recordServerError(`persist-build:${record.id}`, msg);
+        throw new PersistenceError(msg, dbRes.code || 'db_error', mapStorageOpToHttpStatus(dbRes));
+      }
     }
+    try { saveBuild(record); } catch { /* local cache non-fatal when durable DB succeeded */ }
     return record;
   }
 
@@ -1219,10 +1291,15 @@ export function registerPlatformApp(
   }
 
   async function persistQueueJob(job: BuildQueueJob): Promise<BuildQueueJob> {
-    try { saveQueueJob(job); } catch { /* ignore */ }
     if (isDurableStorageConfigured()) {
-      await upsertQueueJobDb(job, queuedArchiveStorageKey(job.buildId));
+      const dbRes = await upsertQueueJobDbDetailed(job, queuedArchiveStorageKey(job.buildId));
+      if (!dbRes.ok) {
+        const msg = dbRes.message || 'Échec de sauvegarde de la tâche de compilation dans Supabase PostgreSQL.';
+        recordServerError(`persist-job:${job.buildId}`, msg);
+        throw new PersistenceError(msg, dbRes.code || 'db_error', mapStorageOpToHttpStatus(dbRes));
+      }
     }
+    try { saveQueueJob(job); } catch { /* local cache non-fatal when durable DB succeeded */ }
     return job;
   }
 
@@ -1242,18 +1319,74 @@ export function registerPlatformApp(
   }
 
   async function persistSharedProject(snapshot: SharedProjectSnapshot): Promise<SharedProjectSnapshot> {
-    try { upsertSharedProject(snapshot); } catch { /* ignore */ }
     if (isDurableStorageConfigured()) {
-      await upsertSharedProjectDb(snapshot);
+      const dbRes = await upsertSharedProjectDbDetailed(snapshot);
+      if (!dbRes.ok) {
+        const msg = dbRes.message || 'Échec de sauvegarde du projet partagé dans Supabase PostgreSQL.';
+        recordServerError(`persist-project:${snapshot.id}`, msg);
+        throw new PersistenceError(msg, dbRes.code || 'db_error', mapStorageOpToHttpStatus(dbRes));
+      }
     }
+    try { upsertSharedProject(snapshot); } catch { /* local cache non-fatal when durable DB succeeded */ }
     return snapshot;
   }
 
   async function removeSharedProject(projectId: string): Promise<void> {
-    try { deleteSharedProject(projectId); } catch { /* ignore */ }
     if (isDurableStorageConfigured()) {
-      await deleteSharedProjectDb(projectId);
+      const dbRes = await deleteSharedProjectDbDetailed(projectId);
+      if (!dbRes.ok) {
+        const msg = dbRes.message || 'Échec de suppression du projet partagé dans Supabase PostgreSQL.';
+        recordServerError(`delete-project:${projectId}`, msg);
+        throw new PersistenceError(msg, dbRes.code || 'db_error', mapStorageOpToHttpStatus(dbRes));
+      }
     }
+    try { deleteSharedProject(projectId); } catch { /* ignore */ }
+  }
+
+  async function checkAndRecoverStaleJobs(jobsInput?: BuildQueueJob[]): Promise<number> {
+    const staleMs = resolveStaleExternalJobMs();
+    const nowMs = Date.now();
+    const jobs = jobsInput ?? (await listQueueJobsWithHydration());
+    let recovered = 0;
+
+    for (const job of jobs) {
+      if (job.status !== 'running' && !(job.status === 'queued' && (isVercelServerless || isExternalWorkerConfigured()))) {
+        continue;
+      }
+      if (activeWorkers.has(job.buildId)) continue;
+      const updatedMs = Date.parse(job.updatedAt || job.createdAt || '');
+      if (!Number.isFinite(updatedMs) || nowMs - updatedMs < staleMs) continue;
+
+      const minutes = Math.round((nowMs - updatedMs) / 60_000);
+      const reason = `Délai d’attente dépassé (${minutes} min sans réponse du worker de compilation). La tâche a été marquée en échec pour éviter un blocage permanent — vous pouvez la relancer.`;
+      try {
+        await persistQueueJobUpdate(job.buildId, {
+          status: 'failed',
+          workerPid: undefined,
+          lastError: reason,
+        });
+        const build = await getBuildWithHydration(job.buildId);
+        if (build && build.buildStatus !== 'succeeded' && build.buildStatus !== 'failed') {
+          await persistBuildUpdate(job.buildId, {
+            buildStatus: 'failed',
+            errorCode: 'server_error',
+            errorOrigin: 'worker',
+            errorMessage: reason,
+            canRetry: isDurableStorageConfigured() || fs.existsSync(job.archivePath),
+            finishedAt: new Date().toISOString(),
+            logs: [
+              ...build.logs,
+              { ts: new Date().toISOString(), stage: 'worker', level: 'error', message: reason },
+            ],
+          });
+        }
+        recordServerError(`stale-job:${job.buildId}`, reason);
+        recovered += 1;
+      } catch {
+        // Non-fatal during list/status read; next poll will retry recovery
+      }
+    }
+    return recovered;
   }
 
   async function getNextVersionDurable(projectId: string): Promise<number> {
@@ -1286,53 +1419,114 @@ export function registerPlatformApp(
     return { ok: true, outDir };
   }
 
-  async function syncCompletedBuildArtifactsToStorage(build: BuildRecord): Promise<void> {
-    if (!isDurableStorageConfigured()) return;
+  async function syncCompletedBuildArtifactsToStorage(build: BuildRecord): Promise<{
+    ok: boolean;
+    uploaded: number;
+    failed: number;
+    truncated: boolean;
+    errors: string[];
+  }> {
+    if (!isDurableStorageConfigured()) {
+      return { ok: true, uploaded: 0, failed: 0, truncated: false, errors: [] };
+    }
+    let uploaded = 0;
+    let failed = 0;
+    let truncated = false;
+    const errors: string[] = [];
+
     const outDir = getBuildOutputDir(build.projectId, build.version);
     if (outDir && fs.existsSync(outDir)) {
-      await uploadDirectoryToStorage(
+      const outRes = await uploadDirectoryToStorage(
         getBuildsBucket(),
         buildOutputStoragePrefix(build.projectId, build.version),
         outDir,
         getMimeType,
+        1000,
       );
+      uploaded += outRes.uploaded;
+      failed += outRes.failed;
+      if (outRes.truncated) {
+        truncated = true;
+        errors.push('Sortie compilée tronquée au-delà de 1000 fichiers lors de la synchronisation Supabase.');
+      }
+      if (outRes.failed > 0) {
+        errors.push(`${outRes.failed} fichier(s) compilé(s) n’ont pas pu être envoyés vers ${getBuildsBucket()}.`);
+      }
     }
+
     const manifestPath = getBuildSourceManifestPath(build.projectId, build.version);
     if (manifestPath && fs.existsSync(manifestPath)) {
       try {
-        await uploadStorageObject(
+        const res = await uploadStorageObjectDetailed(
           getBuildsBucket(),
           buildSourceManifestStorageKey(build.projectId, build.version),
           fs.readFileSync(manifestPath),
           'application/json',
         );
-      } catch {
-        // ignore
+        if (res.ok) uploaded += 1;
+        else {
+          failed += 1;
+          errors.push(`manifest.json : ${res.message || 'échec'}`);
+        }
+      } catch (err) {
+        failed += 1;
+        errors.push(`manifest.json : ${err instanceof Error ? err.message : 'erreur lecture'}`);
       }
     }
+
     const srcArchivePath = getBuildSourceArchivePath(build.projectId, build.version);
     if (srcArchivePath && fs.existsSync(srcArchivePath)) {
       try {
-        await uploadStorageObject(
-          getArchivesBucket(),
-          buildSourceArchiveStorageKey(build.projectId, build.version),
-          fs.readFileSync(srcArchivePath),
-          'application/zip',
-        );
-      } catch {
-        // ignore
+        const stat = fs.statSync(srcArchivePath);
+        const res =
+          stat.size > TUS_THRESHOLD_BYTES
+            ? await uploadStorageFileTus(
+                getArchivesBucket(),
+                buildSourceArchiveStorageKey(build.projectId, build.version),
+                srcArchivePath,
+                'application/zip',
+              )
+            : await uploadStorageObjectDetailed(
+                getArchivesBucket(),
+                buildSourceArchiveStorageKey(build.projectId, build.version),
+                fs.readFileSync(srcArchivePath),
+                'application/zip',
+              );
+        if (res.ok) uploaded += 1;
+        else {
+          failed += 1;
+          errors.push(`archive.zip : ${res.message || 'échec'}`);
+        }
+      } catch (err) {
+        failed += 1;
+        errors.push(`archive.zip : ${err instanceof Error ? err.message : 'erreur lecture'}`);
       }
     }
+
     const srcFilesDir = getBuildSourceFilesDir(build.projectId, build.version);
     if (srcFilesDir && fs.existsSync(srcFilesDir)) {
-      await uploadDirectoryToStorage(
+      const srcRes = await uploadDirectoryToStorage(
         getBuildsBucket(),
         buildSourceFilesStoragePrefix(build.projectId, build.version),
         srcFilesDir,
         getMimeType,
-        300,
+        1000,
       );
+      uploaded += srcRes.uploaded;
+      failed += srcRes.failed;
+      if (srcRes.truncated) {
+        truncated = true;
+        errors.push('Fichiers sources tronqués au-delà de 1000 fichiers lors de la synchronisation Supabase.');
+      }
+      if (srcRes.failed > 0) {
+        errors.push(`${srcRes.failed} fichier(s) source(s) n’ont pas pu être envoyés vers ${getBuildsBucket()}.`);
+      }
     }
+
+    if (errors.length > 0) {
+      recordServerError(`artifact-sync:${build.id}`, errors.join(' | '));
+    }
+    return { ok: failed === 0 && !truncated, uploaded, failed, truncated, errors };
   }
 
   function canAccessBuildPreview(
@@ -1416,22 +1610,28 @@ export function registerPlatformApp(
     return resolveConfinedPath(UPLOAD_SESSIONS_ROOT, uploadId);
   }
 
-  async function saveUploadSession(session: DurableUploadSession): Promise<boolean> {
+  async function saveUploadSession(session: DurableUploadSession): Promise<StorageOpResult> {
     if (isDurableStorageConfigured()) {
-      const dbOk = await upsertUploadSessionDb(session, UPLOAD_SESSION_TTL_MS);
-      if (!dbOk) return false;
+      const dbRes = await upsertUploadSessionDbDetailed(session, UPLOAD_SESSION_TTL_MS);
+      if (!dbRes.ok) return dbRes;
     }
     const dir = getUploadSessionDir(session.uploadId);
     if (dir) {
       try {
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, 'session.json'), JSON.stringify(session), 'utf8');
-      } catch {
-        // Non-fatal if durable DB succeeded
-        return isDurableStorageConfigured();
+      } catch (err) {
+        if (!isDurableStorageConfigured()) {
+          return {
+            ok: false,
+            status: 500,
+            code: 'storage_error',
+            message: err instanceof Error ? err.message : 'Erreur d’écriture locale de session.',
+          };
+        }
       }
     }
-    return true;
+    return { ok: true, status: 200 };
   }
 
   async function loadUploadSession(uploadId: string): Promise<DurableUploadSession | null> {
@@ -1499,7 +1699,7 @@ export function registerPlatformApp(
   async function dispatchExternalWorker(
     job: BuildQueueJob,
     build: BuildRecord,
-    callbackUrl: string | null,
+    callbackInfo: { url: string | null; warning: string | null },
   ): Promise<{ dispatched: boolean; error?: string }> {
     const urlCheck = validateExternalWorkerUrl(process.env.EXTERNAL_BUILD_WORKER_URL || '');
     const token = getWorkerBearerToken();
@@ -1516,13 +1716,50 @@ export function registerPlatformApp(
       };
     }
 
-    const storageKey = queuedArchiveStorageKey(build.id);
+    const storageKey = build.archiveStorageKey || queuedArchiveStorageKey(build.id);
     const archiveSignedUrl = isDurableStorageConfigured()
       ? await createSignedStorageUrl(getArchivesBucket(), storageKey, 1800)
       : null;
 
+    if (isDurableStorageConfigured() && !archiveSignedUrl) {
+      const msg = 'Impossible de générer une URL signée temporaire pour que le worker télécharge l’archive depuis Supabase Storage.';
+      await persistQueueJobUpdate(job.buildId, { status: 'failed', lastError: msg });
+      await persistBuildUpdate(job.buildId, {
+        buildStatus: 'failed',
+        errorCode: 'storage_error',
+        errorOrigin: 'storage',
+        errorMessage: msg,
+        canRetry: true,
+        finishedAt: new Date().toISOString(),
+        logs: [
+          ...build.logs,
+          { ts: new Date().toISOString(), stage: 'worker', level: 'error', message: msg },
+        ],
+      });
+      return { dispatched: false, error: msg };
+    }
+
     const now = new Date().toISOString();
     const nextAttempt = (job.attempts || 0) + 1;
+    const dispatchLogs: BuildLogEntry[] = [
+      ...build.logs,
+      {
+        ts: now,
+        stage: 'worker',
+        level: 'info',
+        message: 'Tâche transmise au worker de compilation externe sécurisé.',
+      },
+    ];
+    if (callbackInfo.warning) {
+      dispatchLogs.push({
+        ts: now,
+        stage: 'worker',
+        level: 'warn',
+        message: callbackInfo.warning,
+      });
+    }
+
+    // Confirm durable state writes BEFORE triggering external worker (no ghost jobs)
     await persistQueueJobUpdate(job.buildId, {
       status: 'running',
       attempts: nextAttempt,
@@ -1535,15 +1772,7 @@ export function registerPlatformApp(
       errorCode: undefined,
       errorOrigin: undefined,
       errorMessage: undefined,
-      logs: [
-        ...build.logs,
-        {
-          ts: now,
-          stage: 'worker',
-          level: 'info',
-          message: 'Tâche transmise au worker de compilation externe sécurisé.',
-        },
-      ],
+      logs: dispatchLogs,
     });
 
     const controller = new AbortController();
@@ -1562,12 +1791,14 @@ export function registerPlatformApp(
           version: build.version,
           fileName: build.fileName,
           archiveSize: build.archiveSize,
+          archiveSha256: build.archiveSha256,
+          archiveStorageVerified: Boolean(build.storageVerified),
           allowStaticWithoutPackageJson: job.allowStaticWithoutPackageJson,
           archiveStorageKey: storageKey,
           archiveSignedUrl,
           archivesBucket: getArchivesBucket(),
           buildsBucket: getBuildsBucket(),
-          callbackUrl,
+          callbackUrl: callbackInfo.url,
         }),
         signal: controller.signal,
       });
@@ -1707,13 +1938,36 @@ export function registerPlatformApp(
       // Mirror completed local build artifacts & status to Supabase durable storage when configured
       if (isDurableStorageConfigured()) {
         void (async () => {
-          const finalBuild = getBuild(job.buildId);
-          const finalJob = getQueueJob(job.buildId);
-          if (finalBuild?.buildStatus === 'succeeded') {
-            await syncCompletedBuildArtifactsToStorage(finalBuild);
+          try {
+            const finalBuild = getBuild(job.buildId);
+            const finalJob = getQueueJob(job.buildId);
+            if (finalBuild?.buildStatus === 'succeeded') {
+              const syncRes = await syncCompletedBuildArtifactsToStorage(finalBuild);
+              if (!syncRes.ok) {
+                const warnMsg = `Synchronisation Supabase Storage partielle (${syncRes.errors.join(' | ')})`;
+                updateBuild(job.buildId, {
+                  logs: [
+                    ...finalBuild.logs,
+                    { ts: new Date().toISOString(), stage: 'storage', level: 'warn', message: warnMsg },
+                  ],
+                });
+              }
+            }
+            const refreshedBuild = getBuild(job.buildId);
+            if (refreshedBuild) {
+              const bRes = await upsertBuildDbDetailed(refreshedBuild);
+              if (!bRes.ok) recordServerError(`sync-build-db:${job.buildId}`, bRes.message || 'DB error');
+            }
+            if (finalJob) {
+              const jRes = await upsertQueueJobDbDetailed(finalJob, queuedArchiveStorageKey(finalJob.buildId));
+              if (!jRes.ok) recordServerError(`sync-job-db:${job.buildId}`, jRes.message || 'DB error');
+            }
+          } catch (err) {
+            recordServerError(
+              `sync-worker-bg:${job.buildId}`,
+              err instanceof Error ? err.message : 'Erreur synchronisation arrière-plan',
+            );
           }
-          if (finalBuild) await upsertBuildDb(finalBuild);
-          if (finalJob) await upsertQueueJobDb(finalJob, queuedArchiveStorageKey(finalJob.buildId));
         })();
       }
 
@@ -1742,8 +1996,8 @@ export function registerPlatformApp(
     build: BuildRecord,
   ): Promise<BuildRecord> {
     if (isExternalWorkerConfigured()) {
-      const callbackUrl = resolvePublicCallbackUrl(req, build.id);
-      await dispatchExternalWorker(job, build, callbackUrl);
+      const callbackInfo = resolvePublicCallbackUrl(req, build.id);
+      await dispatchExternalWorker(job, build, callbackInfo);
       return (await getBuildWithHydration(build.id)) ?? build;
     }
     if (enableLocalWorker && !isVercelServerless) {
@@ -1817,6 +2071,9 @@ export function registerPlatformApp(
       archiveSize: number;
       archivePath: string;
       allowStatic: boolean;
+      archiveSha256?: string;
+      archiveStorageKey?: string;
+      storageVerified?: boolean;
     },
   ): Promise<BuildRecord> {
     const now = new Date().toISOString();
@@ -1828,6 +2085,9 @@ export function registerPlatformApp(
       version: params.version,
       fileName: params.safeFileName,
       archiveSize: params.archiveSize,
+      archiveSha256: params.archiveSha256,
+      archiveStorageKey: params.archiveStorageKey,
+      storageVerified: params.storageVerified,
       mode: params.allowStatic ? 'static' : 'compiled',
       framework: 'unknown',
       packageManager: 'npm',
@@ -1848,7 +2108,9 @@ export function registerPlatformApp(
           ts: now,
           stage: 'queue',
           level: 'info',
-          message: `Archive « ${params.safeFileName} » (${(params.archiveSize / 1024).toFixed(1)} Ko) enregistrée dans la ${storageBackendLabel} (v${params.version}).`,
+          message: `Archive « ${params.safeFileName} » (${(params.archiveSize / 1024).toFixed(1)} Ko${
+            params.storageVerified ? ', intégrité vérifiée' : ''
+          }) enregistrée dans la ${storageBackendLabel} (v${params.version}).`,
         },
       ],
       createdAt: now,
@@ -1923,21 +2185,24 @@ export function registerPlatformApp(
     res.json({ ip, model, platform, userAgent });
   });
 
-  app.get('/api/diagnostics', adminApiLimiter, requireAdmin, async (_req: Request, res: Response) => {
+  app.get('/api/diagnostics', adminApiLimiter, requireAdmin, async (req: Request, res: Response) => {
     try {
-      const [tools, storageCheck, builds, jobs, projects] = await Promise.all([
+      const [tools, storageCheck, initialJobs, builds, projects, durableHealth] = await Promise.all([
         probeBuildToolchain(),
         Promise.resolve(checkStorageWritable()),
-        listBuildsWithHydration(),
         listQueueJobsWithHydration(),
+        listBuildsWithHydration(),
         listSharedProjectsWithHydration(),
+        isDurableStorageConfigured() ? checkDurableHealth() : Promise.resolve(undefined),
       ]);
-      const cloudStorageConfigured = Boolean(
-        process.env.GCS_BUCKET || process.env.S3_BUCKET || getSupabaseStatus().configured,
-      );
+      await checkAndRecoverStaleJobs(initialJobs);
+      const jobs = await listQueueJobsWithHydration();
+
+      const durable = isDurableStorageConfigured();
+      const cloudStorageConfigured = durable || Boolean(process.env.GCS_BUCKET || process.env.S3_BUCKET);
       const supabaseAuthConfigured = isSupabaseAuthVerifierConfigured();
       const externalWorkerConfigured = isExternalWorkerConfigured();
-      const durable = cloudStorageConfigured;
+      const callbackCheck = resolvePublicCallbackUrl(req, 'healthcheck');
       const latest = builds[0] ?? null;
       const latestStage = latest?.logs?.[latest.logs.length - 1]?.stage ?? null;
       const mem = process.memoryUsage();
@@ -1958,10 +2223,31 @@ export function registerPlatformApp(
           'Stockage local éphémère (disque conteneur). Configurez Supabase Storage (URL + Service Role Key) pour une persistance durable.',
         );
       }
+      if (durable && durableHealth) {
+        if (!durableHealth.archivesBucketOk) {
+          warningParts.push(
+            `Bucket ${durableHealth.archivesBucket} inaccessible (${durableHealth.archivesBucketCode || 'erreur'}). Exécutez la migration 007.`,
+          );
+        }
+        if (!durableHealth.buildsBucketOk) {
+          warningParts.push(
+            `Bucket ${durableHealth.buildsBucket} inaccessible (${durableHealth.buildsBucketCode || 'erreur'}). Exécutez la migration 007.`,
+          );
+        }
+        const missingTables = Object.entries(durableHealth.tables)
+          .filter(([, st]) => !st.ok)
+          .map(([name, st]) => `${name} (${st.code || 'erreur'})`);
+        if (missingTables.length > 0) {
+          warningParts.push(`Tables Supabase inaccessibles : ${missingTables.join(', ')}. Exécutez la migration 007.`);
+        }
+      }
       if (isVercelServerless && !externalWorkerConfigured) {
         warningParts.push(
           'Environnement Vercel serverless détecté sans worker externe : configurez EXTERNAL_BUILD_WORKER_URL et BUILD_WORKER_TOKEN pour la compilation complète.',
         );
+      }
+      if (externalWorkerConfigured && callbackCheck.warning) {
+        warningParts.push(callbackCheck.warning);
       }
 
       const payload: ServerDiagnostics = {
@@ -1994,7 +2280,7 @@ export function registerPlatformApp(
         },
         tools,
         storage: {
-          backend: cloudStorageConfigured ? 'cloud' : 'local-disk',
+          backend: durable ? 'cloud' : 'local-disk',
           writable: storageCheck.writable,
           durable,
           cloudStorageConfigured,
@@ -2003,6 +2289,20 @@ export function registerPlatformApp(
           publishedProjects: projects.filter((p) => p.isPublished).length,
           totalBytes: getStorageTotalBytes(),
           warning: warningParts.length > 0 ? warningParts.join(' ') : null,
+          archivesBucket: durable ? getArchivesBucket() : undefined,
+          buildsBucket: durable ? getBuildsBucket() : undefined,
+          storageChecks: durableHealth
+            ? {
+                archivesBucketOk: durableHealth.archivesBucketOk,
+                archivesBucketCode: durableHealth.archivesBucketCode,
+                buildsBucketOk: durableHealth.buildsBucketOk,
+                buildsBucketCode: durableHealth.buildsBucketCode,
+                tables: durableHealth.tables,
+              }
+            : undefined,
+          planSizeLimitNote:
+            'Buckets réglés à 65 MiB. Sur Supabase Free, la limite globale plateforme reste plafonnée à 50 Mo par fichier (plan Pro requis pour 50–65 Mo).',
+          callbackUrlWarning: externalWorkerConfigured ? callbackCheck.warning : null,
         },
         lastServerError: getLastServerError(),
         latestBuild: latest
@@ -2026,19 +2326,19 @@ export function registerPlatformApp(
       };
       res.json(payload);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erreur lors de la collecte du diagnostic.';
-      recordServerError('diagnostics', msg);
-      res.status(500).json({
-        errorCode: 'server_error',
-        errorOrigin: 'server',
-        error: isProd ? 'Erreur serveur lors du diagnostic.' : msg,
-      });
+      sendRouteError(res, err, 'Erreur serveur lors du diagnostic.');
     }
   });
 
   app.get('/api/queue', adminApiLimiter, requireAdmin, async (_req: Request, res: Response) => {
-    const jobs = await listQueueJobsWithHydration();
-    res.json(jobs);
+    try {
+      const initialJobs = await listQueueJobsWithHydration();
+      const recovered = await checkAndRecoverStaleJobs(initialJobs);
+      const jobs = recovered > 0 ? await listQueueJobsWithHydration() : initialJobs;
+      res.json(jobs);
+    } catch (err) {
+      sendRouteError(res, err, 'Impossible de lire la file d’attente.');
+    }
   });
 
   // ---------- External Worker Callback (strict Bearer token check, BEFORE express.json limit override) ----------
@@ -2072,6 +2372,15 @@ export function registerPlatformApp(
       const allowedStatuses = new Set(['queued', 'installing', 'building', 'verifying', 'succeeded', 'failed']);
       if (!body.buildStatus || !allowedStatuses.has(body.buildStatus)) {
         res.status(400).json({ error: 'Statut de build invalide.' });
+        return;
+      }
+
+      // Prevent invalid status regression once a build has already succeeded
+      if (existing.buildStatus === 'succeeded' && body.buildStatus !== 'succeeded') {
+        res.status(409).json({
+          error: 'Transition invalide : un build déjà réussi ne peut pas régresser.',
+          buildStatus: existing.buildStatus,
+        });
         return;
       }
 
@@ -2147,30 +2456,249 @@ export function registerPlatformApp(
         canRetry: body.buildStatus === 'failed',
       };
 
-      const updated = await persistBuildUpdate(buildId, patch);
-      if (body.buildStatus === 'succeeded') {
-        await persistQueueJobUpdate(buildId, { status: 'completed', lastError: undefined });
-      } else if (body.buildStatus === 'failed') {
-        await persistQueueJobUpdate(buildId, {
-          status: 'failed',
-          lastError: patch.errorMessage || 'Compilation échouée (worker externe).',
-        });
-      }
+      try {
+        const updated = await persistBuildUpdate(buildId, patch);
+        if (body.buildStatus === 'succeeded') {
+          await persistQueueJobUpdate(buildId, { status: 'completed', lastError: undefined });
+        } else if (body.buildStatus === 'failed') {
+          await persistQueueJobUpdate(buildId, {
+            status: 'failed',
+            lastError: patch.errorMessage || 'Compilation échouée (worker externe).',
+          });
+        } else {
+          // Heartbeat update keeps long active builds from triggering stale-job recovery
+          await persistQueueJobUpdate(buildId, { status: 'running' });
+        }
 
-      if (body.sourceManifest && isDurableStorageConfigured()) {
-        await uploadStorageObject(
-          getBuildsBucket(),
-          buildSourceManifestStorageKey(existing.projectId, existing.version),
-          Buffer.from(JSON.stringify(body.sourceManifest), 'utf8'),
-          'application/json',
-        );
-      }
+        if (body.sourceManifest && isDurableStorageConfigured()) {
+          const manifestUpload = await uploadStorageObjectDetailed(
+            getBuildsBucket(),
+            buildSourceManifestStorageKey(existing.projectId, existing.version),
+            Buffer.from(JSON.stringify(body.sourceManifest), 'utf8'),
+            'application/json',
+          );
+          if (!manifestUpload.ok) {
+            recordServerError(
+              `callback-manifest:${buildId}`,
+              manifestUpload.message || 'Échec upload manifest.json',
+            );
+          }
+        }
 
-      res.json({ ok: true, buildStatus: updated?.buildStatus });
+        res.json({ ok: true, buildStatus: updated?.buildStatus });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible d’enregistrer le retour du worker.');
+      }
     },
   );
 
   // ---------- Raw Binary / Chunked Upload Routes (BEFORE global express.json) ----------
+
+  // Direct signed upload (bypasses Vercel 4.5 MB body limit & 30 s assembly timeout;
+  // browser uploads straight to Supabase Storage via TUS 6 MB resumable or signed PUT)
+  app.post(
+    '/api/builds/upload/direct-init',
+    requireSafeOriginHeader,
+    uploadLimiter,
+    requireAdmin,
+    express.json({ limit: '16kb' }),
+    async (req: Request, res: Response) => {
+      try {
+        if (!isDurableStorageConfigured()) {
+          res.json({ directUploadAvailable: false, reason: 'durable_storage_not_configured' });
+          return;
+        }
+        const body = (req.body || {}) as {
+          fileName?: string;
+          totalSize?: number;
+          expectedSha256?: string;
+          projectId?: string;
+          projectTitle?: string;
+          allowStaticWithoutPackageJson?: boolean;
+        };
+        const totalSize = Number(body.totalSize);
+        if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: 'Taille totale de l’archive invalide.',
+          });
+          return;
+        }
+        if (totalSize > MAX_ARCHIVE_BYTES) {
+          const maxMb = Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024));
+          res.status(413).json({
+            errorCode: 'archive_too_large',
+            errorOrigin: 'archive',
+            error: `Archive trop volumineuse (${(totalSize / (1024 * 1024)).toFixed(1)} Mo, limite serveur : ${maxMb} Mo).`,
+          });
+          return;
+        }
+
+        const meta = sanitizeUploadMeta({
+          fileName: body.fileName,
+          projectId: body.projectId,
+          projectTitle: body.projectTitle,
+          allowStatic: body.allowStaticWithoutPackageJson,
+        });
+        const expectedSha256 =
+          typeof body.expectedSha256 === 'string' && SHA256_HEX_RE.test(body.expectedSha256.trim())
+            ? body.expectedSha256.trim().toLowerCase()
+            : undefined;
+
+        const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+        const buildId = generateBuildId();
+        const objectKey = queuedArchiveStorageKey(buildId);
+        const bucket = getArchivesBucket();
+
+        const signed = await createSignedUploadUrlDetailed(bucket, objectKey);
+        if (!signed.ok || !signed.signedUrl) {
+          res.status(mapStorageOpToHttpStatus(signed)).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            storageErrorCode: signed.code || 'storage_error',
+            error:
+              signed.message ||
+              'Impossible de préparer l’envoi direct vers Supabase Storage.',
+          });
+          return;
+        }
+
+        const now = Date.now();
+        const sessionSave = await saveUploadSession({
+          uploadId,
+          userId: req.authCtx!.userId,
+          fileName: meta.safeFileName,
+          projectId: meta.projectId,
+          projectTitle: meta.projectTitle,
+          allowStatic: meta.allowStatic,
+          totalSize,
+          totalChunks: 1,
+          receivedChunks: {},
+          createdAtMs: now,
+          updatedAtMs: now,
+          mode: 'direct',
+          buildId,
+          objectKey,
+          expectedSha256,
+        });
+        if (!sessionSave.ok) {
+          res.status(mapStorageOpToHttpStatus(sessionSave)).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            storageErrorCode: sessionSave.code || 'db_error',
+            error:
+              sessionSave.message ||
+              'Impossible d’enregistrer la session d’upload dans Supabase (vérifiez la migration 007).',
+          });
+          return;
+        }
+
+        res.status(201).json({
+          directUploadAvailable: true,
+          uploadId,
+          buildId,
+          bucket,
+          objectKey,
+          signedUrl: signed.signedUrl,
+          token: signed.token,
+          tusEndpoint: signed.tusEndpoint,
+          tusChunkSize: TUS_CHUNK_BYTES,
+          useTus: totalSize > TUS_THRESHOLD_BYTES,
+          expiresInSeconds: signed.expiresInSeconds ?? 7200,
+        });
+      } catch (err) {
+        sendRouteError(res, err, 'Erreur lors de l’initialisation de l’envoi direct.');
+      }
+    },
+  );
+
+  app.post(
+    '/api/builds/upload/direct-complete',
+    requireSafeOriginHeader,
+    uploadLimiter,
+    requireAdmin,
+    express.json({ limit: '16kb' }),
+    async (req: Request, res: Response) => {
+      try {
+        const body = (req.body || {}) as { uploadId?: string; sha256?: string };
+        const uploadId = String(body.uploadId || '').trim();
+        const session = await loadUploadSession(uploadId);
+        if (
+          !session ||
+          session.mode !== 'direct' ||
+          !session.buildId ||
+          !session.objectKey ||
+          session.userId !== req.authCtx?.userId
+        ) {
+          res.status(404).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'server',
+            error: 'Session d’envoi direct introuvable ou expirée.',
+          });
+          return;
+        }
+
+        const bucket = getArchivesBucket();
+        const integrity = await verifyStorageObjectIntegrity(
+          bucket,
+          session.objectKey,
+          session.totalSize,
+          true,
+        );
+        if (!integrity.ok) {
+          if (integrity.code === 'invalid_archive') {
+            await deleteStorageObjects(bucket, [session.objectKey]);
+            await cleanupUploadSession(uploadId);
+          }
+          res.status(mapStorageOpToHttpStatus(integrity)).json({
+            errorCode: integrity.code === 'invalid_archive' ? 'invalid_archive' : 'storage_error',
+            errorOrigin: integrity.code === 'invalid_archive' ? 'archive' : 'storage',
+            storageErrorCode: integrity.code || 'integrity_mismatch',
+            error:
+              integrity.message ||
+              'Échec de vérification d’intégrité de l’archive dans Supabase Storage.',
+          });
+          return;
+        }
+
+        const archiveSha256 =
+          (typeof body.sha256 === 'string' && SHA256_HEX_RE.test(body.sha256.trim())
+            ? body.sha256.trim().toLowerCase()
+            : undefined) || session.expectedSha256;
+
+        const version = await getNextVersionDurable(session.projectId);
+        const archivePath = getQueuedArchivePath(session.buildId) || session.objectKey;
+
+        // Hydrate to local disk ONLY if a local isolated worker will execute on this host
+        if (enableLocalWorker && !isVercelServerless && !isExternalWorkerConfigured()) {
+          const localPath = getQueuedArchivePath(session.buildId);
+          if (localPath) {
+            await ensureRemoteObjectLocal(bucket, session.objectKey, localPath);
+          }
+        }
+
+        const record = await enqueueArchiveBuildRecord(req, {
+          buildId: session.buildId,
+          projectId: session.projectId,
+          projectTitle: session.projectTitle,
+          version,
+          safeFileName: session.fileName,
+          archiveSize: integrity.actualSize ?? session.totalSize,
+          archivePath,
+          allowStatic: session.allowStatic,
+          archiveSha256,
+          archiveStorageKey: session.objectKey,
+          storageVerified: true,
+        });
+
+        await cleanupUploadSession(uploadId);
+        res.status(202).json(record);
+      } catch (err) {
+        sendRouteError(res, err, 'Erreur lors de la finalisation de l’envoi direct.');
+      }
+    },
+  );
 
   app.post(
     '/api/builds/upload/init',
@@ -2179,109 +2707,161 @@ export function registerPlatformApp(
     requireAdmin,
     express.json({ limit: '16kb' }),
     async (req: Request, res: Response) => {
-      pruneExpiredLocalUploadSessions();
-      const body = (req.body || {}) as {
-        fileName?: string;
-        totalSize?: number;
-        totalChunks?: number;
-        projectId?: string;
-        projectTitle?: string;
-        allowStaticWithoutPackageJson?: boolean;
-      };
-      const totalSize = Number(body.totalSize);
-      const totalChunks = Number(body.totalChunks);
-      if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'client',
-          error: 'Taille totale de l’archive invalide.',
-        });
-        return;
-      }
-      if (totalSize > MAX_ARCHIVE_BYTES) {
-        const maxMb = Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024));
-        res.status(413).json({
-          errorCode: 'archive_too_large',
-          errorOrigin: 'archive',
-          error: `Archive trop volumineuse (${(totalSize / (1024 * 1024)).toFixed(1)} Mo, limite serveur : ${maxMb} Mo).`,
-        });
-        return;
-      }
-      const expectedMinChunks = Math.ceil(totalSize / CHUNK_UPLOAD_BYTES);
-      if (
-        !Number.isInteger(totalChunks) ||
-        totalChunks < expectedMinChunks ||
-        totalChunks > MAX_CHUNK_COUNT
-      ) {
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'client',
-          error: 'Nombre de segments d’upload invalide.',
-        });
-        return;
-      }
-
-      const meta = sanitizeUploadMeta({
-        fileName: body.fileName,
-        projectId: body.projectId,
-        projectTitle: body.projectTitle,
-        allowStatic: body.allowStaticWithoutPackageJson,
-      });
-      const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
-
-      if (!isDurableStorageConfigured()) {
-        const sessionDir = getUploadSessionDir(uploadId);
-        if (!sessionDir) {
-          res.status(500).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: 'Impossible de créer la session de téléversement.',
+      try {
+        pruneExpiredLocalUploadSessions();
+        const body = (req.body || {}) as {
+          fileName?: string;
+          totalSize?: number;
+          totalChunks?: number;
+          expectedSha256?: string;
+          projectId?: string;
+          projectTitle?: string;
+          allowStaticWithoutPackageJson?: boolean;
+        };
+        const totalSize = Number(body.totalSize);
+        const totalChunks = Number(body.totalChunks);
+        if (!Number.isFinite(totalSize) || totalSize <= 0 || !Number.isInteger(totalSize)) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: 'Taille totale de l’archive invalide.',
           });
           return;
         }
-        try {
-          ensureStorageDirs();
-          fs.mkdirSync(sessionDir, { recursive: true });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Erreur disque';
-          res.status(500).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: `Impossible de réserver l’espace temporaire : ${msg}`,
+        if (totalSize > MAX_ARCHIVE_BYTES) {
+          const maxMb = Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024));
+          res.status(413).json({
+            errorCode: 'archive_too_large',
+            errorOrigin: 'archive',
+            error: `Archive trop volumineuse (${(totalSize / (1024 * 1024)).toFixed(1)} Mo, limite serveur : ${maxMb} Mo).`,
           });
           return;
         }
-      }
+        const expectedMinChunks = Math.ceil(totalSize / CHUNK_UPLOAD_BYTES);
+        if (
+          !Number.isInteger(totalChunks) ||
+          totalChunks < expectedMinChunks ||
+          totalChunks > MAX_CHUNK_COUNT
+        ) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: 'Nombre de segments d’upload invalide.',
+          });
+          return;
+        }
 
-      const now = Date.now();
-      const saved = await saveUploadSession({
-        uploadId,
-        userId: req.authCtx!.userId,
-        fileName: meta.safeFileName,
-        projectId: meta.projectId,
-        projectTitle: meta.projectTitle,
-        allowStatic: meta.allowStatic,
-        totalSize,
-        totalChunks,
-        receivedChunks: {},
-        createdAtMs: now,
-        updatedAtMs: now,
-      });
-      if (!saved) {
-        res.status(503).json({
-          errorCode: 'storage_error',
-          errorOrigin: 'storage',
-          error: 'Impossible d’enregistrer la session d’upload dans le stockage durable (vérifiez la migration 007 dans Supabase).',
+        const meta = sanitizeUploadMeta({
+          fileName: body.fileName,
+          projectId: body.projectId,
+          projectTitle: body.projectTitle,
+          allowStatic: body.allowStaticWithoutPackageJson,
         });
-        return;
-      }
+        const expectedSha256 =
+          typeof body.expectedSha256 === 'string' && SHA256_HEX_RE.test(body.expectedSha256.trim())
+            ? body.expectedSha256.trim().toLowerCase()
+            : undefined;
+        const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
 
-      res.status(201).json({
-        uploadId,
-        chunkSize: CHUNK_UPLOAD_BYTES,
-        totalChunks,
-        durable: isDurableStorageConfigured(),
-      });
+        if (!isDurableStorageConfigured()) {
+          const sessionDir = getUploadSessionDir(uploadId);
+          if (!sessionDir) {
+            res.status(500).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              error: 'Impossible de créer la session de téléversement.',
+            });
+            return;
+          }
+          try {
+            ensureStorageDirs();
+            fs.mkdirSync(sessionDir, { recursive: true });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Erreur disque';
+            res.status(500).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              error: `Impossible de réserver l’espace temporaire : ${msg}`,
+            });
+            return;
+          }
+        }
+
+        const now = Date.now();
+        const saveRes = await saveUploadSession({
+          uploadId,
+          userId: req.authCtx!.userId,
+          fileName: meta.safeFileName,
+          projectId: meta.projectId,
+          projectTitle: meta.projectTitle,
+          allowStatic: meta.allowStatic,
+          totalSize,
+          totalChunks,
+          receivedChunks: {},
+          createdAtMs: now,
+          updatedAtMs: now,
+          mode: 'chunked',
+          expectedSha256,
+        });
+        if (!saveRes.ok) {
+          res.status(mapStorageOpToHttpStatus(saveRes)).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            storageErrorCode: saveRes.code || 'db_error',
+            error:
+              saveRes.message ||
+              'Impossible d’enregistrer la session d’upload dans le stockage durable (vérifiez la migration 007 dans Supabase).',
+          });
+          return;
+        }
+
+        res.status(201).json({
+          uploadId,
+          chunkSize: CHUNK_UPLOAD_BYTES,
+          totalChunks,
+          durable: isDurableStorageConfigured(),
+        });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible d’initialiser la session d’upload.');
+      }
+    },
+  );
+
+  // Resume status endpoint: allows client to skip chunks already stored after a network drop
+  app.get(
+    '/api/builds/upload/:uploadId',
+    adminApiLimiter,
+    requireAdmin,
+    async (req: Request, res: Response) => {
+      try {
+        const uploadId = req.params.uploadId;
+        const session = await loadUploadSession(uploadId);
+        if (!session || session.userId !== req.authCtx?.userId) {
+          res.status(404).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'server',
+            error: 'Session d’upload introuvable ou expirée.',
+          });
+          return;
+        }
+        const receivedChunkIndices = Object.keys(session.receivedChunks)
+          .map((k) => Number(k))
+          .filter((n) => Number.isInteger(n) && n >= 0)
+          .sort((a, b) => a - b);
+        const receivedBytes = Object.values(session.receivedChunks).reduce((acc, n) => acc + n, 0);
+        res.json({
+          uploadId: session.uploadId,
+          mode: session.mode || 'chunked',
+          fileName: session.fileName,
+          totalSize: session.totalSize,
+          totalChunks: session.totalChunks,
+          chunkSize: CHUNK_UPLOAD_BYTES,
+          receivedChunkIndices,
+          receivedBytes,
+        });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de vérifier l’état de la session d’upload.');
+      }
     },
   );
 
@@ -2295,118 +2875,128 @@ export function registerPlatformApp(
       limit: '6mb',
     }),
     async (req: Request, res: Response) => {
-      const uploadId = req.params.uploadId;
-      const idx = Number(req.params.index);
-      const session = await loadUploadSession(uploadId);
-      if (!session || session.userId !== req.authCtx?.userId) {
-        res.status(404).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'server',
-          error: 'Session d’upload introuvable ou expirée.',
-        });
-        return;
-      }
-      if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'client',
-          error: 'Index de segment invalide.',
-        });
-        return;
-      }
-      const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (chunkBuf.length === 0 || chunkBuf.length > CHUNK_UPLOAD_BYTES) {
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'client',
-          error: 'Taille de segment invalide.',
-        });
-        return;
-      }
-      if (idx === 0 && !isZipMagicBytes(chunkBuf)) {
-        await cleanupUploadSession(uploadId);
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'archive',
-          error: 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).',
-        });
-        return;
-      }
-      let currentSum = 0;
-      for (const [k, sz] of Object.entries(session.receivedChunks)) {
-        if (Number(k) !== idx) currentSum += sz;
-      }
-      if (
-        currentSum + chunkBuf.length > session.totalSize ||
-        currentSum + chunkBuf.length > MAX_ARCHIVE_BYTES
-      ) {
-        await cleanupUploadSession(uploadId);
-        res.status(413).json({
-          errorCode: 'archive_too_large',
-          errorOrigin: 'archive',
-          error: 'La taille cumulée des segments dépasse la taille annoncée de l’archive.',
-        });
-        return;
-      }
+      try {
+        const uploadId = req.params.uploadId;
+        const idx = Number(req.params.index);
+        const session = await loadUploadSession(uploadId);
+        if (!session || session.userId !== req.authCtx?.userId) {
+          res.status(404).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'server',
+            error: 'Session d’upload introuvable ou expirée.',
+          });
+          return;
+        }
+        if (!Number.isInteger(idx) || idx < 0 || idx >= session.totalChunks) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: 'Index de segment invalide.',
+          });
+          return;
+        }
+        const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (chunkBuf.length === 0 || chunkBuf.length > CHUNK_UPLOAD_BYTES) {
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'client',
+            error: 'Taille de segment invalide.',
+          });
+          return;
+        }
+        if (idx === 0 && !isZipMagicBytes(chunkBuf)) {
+          await cleanupUploadSession(uploadId);
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'archive',
+            error: 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).',
+          });
+          return;
+        }
+        let currentSum = 0;
+        for (const [k, sz] of Object.entries(session.receivedChunks)) {
+          if (Number(k) !== idx) currentSum += sz;
+        }
+        if (
+          currentSum + chunkBuf.length > session.totalSize ||
+          currentSum + chunkBuf.length > MAX_ARCHIVE_BYTES
+        ) {
+          await cleanupUploadSession(uploadId);
+          res.status(413).json({
+            errorCode: 'archive_too_large',
+            errorOrigin: 'archive',
+            error: 'La taille cumulée des segments dépasse la taille annoncée de l’archive.',
+          });
+          return;
+        }
 
-      if (isDurableStorageConfigured()) {
-        const uploaded = await uploadStorageObject(
-          getArchivesBucket(),
-          chunkStorageKey(uploadId, idx),
-          chunkBuf,
-          'application/octet-stream',
-        );
-        if (!uploaded) {
-          res.status(502).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: `Échec de l’envoi durable du segment ${idx + 1} vers Supabase Storage.`,
-          });
-          return;
+        if (isDurableStorageConfigured()) {
+          const uploadRes = await uploadStorageObjectDetailed(
+            getArchivesBucket(),
+            chunkStorageKey(uploadId, idx),
+            chunkBuf,
+            'application/octet-stream',
+          );
+          if (!uploadRes.ok) {
+            res.status(mapStorageOpToHttpStatus(uploadRes)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: uploadRes.code || 'storage_error',
+              error:
+                uploadRes.message ||
+                `Échec de l’envoi durable du segment ${idx + 1} vers Supabase Storage.`,
+            });
+            return;
+          }
+        } else {
+          const sessionDir = getUploadSessionDir(uploadId);
+          const partPath = sessionDir ? resolveConfinedPath(sessionDir, `chunk_${idx}.part`) : null;
+          if (!partPath) {
+            res.status(500).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              error: 'Chemin de segment invalide.',
+            });
+            return;
+          }
+          try {
+            fs.mkdirSync(sessionDir!, { recursive: true });
+            fs.writeFileSync(partPath, chunkBuf);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
+            res.status(500).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              error: `Échec d’enregistrement du segment ${idx + 1} : ${msg}`,
+            });
+            return;
+          }
         }
-      } else {
-        const sessionDir = getUploadSessionDir(uploadId);
-        const partPath = sessionDir ? resolveConfinedPath(sessionDir, `chunk_${idx}.part`) : null;
-        if (!partPath) {
-          res.status(500).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: 'Chemin de segment invalide.',
-          });
-          return;
-        }
-        try {
-          fs.mkdirSync(sessionDir!, { recursive: true });
-          fs.writeFileSync(partPath, chunkBuf);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
-          res.status(500).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: `Échec d’enregistrement du segment ${idx + 1} : ${msg}`,
-          });
-          return;
-        }
-      }
 
-      session.receivedChunks[idx] = chunkBuf.length;
-      session.updatedAtMs = Date.now();
-      const saved = await saveUploadSession(session);
-      if (!saved) {
-        res.status(503).json({
-          errorCode: 'storage_error',
-          errorOrigin: 'storage',
-          error: `Échec de mise à jour de la session pour le segment ${idx + 1}.`,
+        session.receivedChunks[idx] = chunkBuf.length;
+        session.updatedAtMs = Date.now();
+        const saveRes = await saveUploadSession(session);
+        if (!saveRes.ok) {
+          res.status(mapStorageOpToHttpStatus(saveRes)).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            storageErrorCode: saveRes.code || 'db_error',
+            error:
+              saveRes.message ||
+              `Échec de mise à jour de la session pour le segment ${idx + 1}.`,
+          });
+          return;
+        }
+        const receivedBytes = currentSum + chunkBuf.length;
+        res.status(200).json({
+          ok: true,
+          index: idx,
+          receivedChunks: Object.keys(session.receivedChunks).length,
+          receivedBytes,
         });
-        return;
+      } catch (err) {
+        sendRouteError(res, err, 'Erreur lors de l’envoi du segment.');
       }
-      const receivedBytes = currentSum + chunkBuf.length;
-      res.status(200).json({
-        ok: true,
-        index: idx,
-        receivedChunks: Object.keys(session.receivedChunks).length,
-        receivedBytes,
-      });
     },
   );
 
@@ -2416,144 +3006,177 @@ export function registerPlatformApp(
     uploadLimiter,
     requireAdmin,
     async (req: Request, res: Response) => {
-      const uploadId = req.params.uploadId;
-      const session = await loadUploadSession(uploadId);
-      if (!session || session.userId !== req.authCtx?.userId) {
-        res.status(404).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'server',
-          error: 'Session d’upload introuvable ou expirée.',
-        });
-        return;
-      }
-      for (let i = 0; i < session.totalChunks; i += 1) {
-        if (!(i in session.receivedChunks)) {
-          res.status(400).json({
+      try {
+        const uploadId = req.params.uploadId;
+        const session = await loadUploadSession(uploadId);
+        if (!session || session.userId !== req.authCtx?.userId) {
+          res.status(404).json({
             errorCode: 'invalid_archive',
-            errorOrigin: 'client',
-            error: `Segment manquant (${i + 1}/${session.totalChunks}). Veuillez réessayer l’envoi.`,
+            errorOrigin: 'server',
+            error: 'Session d’upload introuvable ou expirée.',
           });
           return;
         }
-      }
-
-      const buildId = generateBuildId();
-      const version = await getNextVersionDurable(session.projectId);
-      const archivePath = getQueuedArchivePath(buildId);
-      if (!archivePath) {
-        await cleanupUploadSession(uploadId);
-        res.status(500).json({
-          errorCode: 'storage_error',
-          errorOrigin: 'storage',
-          error: 'Impossible de réserver un emplacement sécurisé pour l’archive.',
-        });
-        return;
-      }
-
-      const sessionDir = getUploadSessionDir(uploadId);
-      let totalWritten = 0;
-      let firstFour: Buffer = Buffer.alloc(0);
-      let outFd: number | null = null;
-      try {
-        ensureStorageDirs();
-        outFd = fs.openSync(archivePath, 'w');
         for (let i = 0; i < session.totalChunks; i += 1) {
-          let partBuf: Buffer | null = null;
-          if (isDurableStorageConfigured()) {
-            partBuf = await downloadStorageObject(getArchivesBucket(), chunkStorageKey(uploadId, i));
-          } else if (sessionDir) {
-            const partPath = resolveConfinedPath(sessionDir, `chunk_${i}.part`);
-            if (partPath && fs.existsSync(partPath)) {
-              partBuf = fs.readFileSync(partPath);
-            }
-          }
-          if (!partBuf) {
-            throw new Error(`Segment ${i + 1} introuvable dans le stockage.`);
-          }
-          if (i === 0) {
-            firstFour = Buffer.from(partBuf.subarray(0, 4));
-          }
-          totalWritten += partBuf.length;
-          if (totalWritten > MAX_ARCHIVE_BYTES) {
-            throw new Error('Archive assemblée dépassant la limite autorisée.');
-          }
-          fs.writeSync(outFd, partBuf);
-        }
-        fs.closeSync(outFd);
-        outFd = null;
-      } catch (err) {
-        if (outFd !== null) {
-          try { fs.closeSync(outFd); } catch { /* ignore */ }
-        }
-        try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
-        await cleanupUploadSession(uploadId);
-        const msg = err instanceof Error ? err.message : 'Erreur d’assemblage';
-        recordServerError('upload-assemble', msg);
-        res.status(500).json({
-          errorCode: 'storage_error',
-          errorOrigin: 'storage',
-          error: `Échec de l’assemblage de l’archive : ${msg}`,
-        });
-        return;
-      }
-
-      if (totalWritten !== session.totalSize || !isZipMagicBytes(firstFour)) {
-        try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
-        await cleanupUploadSession(uploadId);
-        res.status(400).json({
-          errorCode: 'invalid_archive',
-          errorOrigin: 'archive',
-          error: !isZipMagicBytes(firstFour)
-            ? 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).'
-            : 'Archive incomplète après assemblage. Veuillez relancer l’importation.',
-        });
-        return;
-      }
-
-      if (isDurableStorageConfigured()) {
-        try {
-          const assembledBuf = fs.readFileSync(archivePath);
-          const uploadedArchive = await uploadStorageObject(
-            getArchivesBucket(),
-            queuedArchiveStorageKey(buildId),
-            assembledBuf,
-            'application/zip',
-            60_000,
-          );
-          if (!uploadedArchive) {
-            try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
-            await cleanupUploadSession(uploadId);
-            res.status(502).json({
-              errorCode: 'storage_error',
-              errorOrigin: 'storage',
-              error: 'Échec de sauvegarde durable de l’archive assemblée dans Supabase Storage.',
+          if (!(i in session.receivedChunks)) {
+            res.status(400).json({
+              errorCode: 'invalid_archive',
+              errorOrigin: 'client',
+              error: `Segment manquant (${i + 1}/${session.totalChunks}). Reprenez l’envoi pour compléter l’archive.`,
             });
             return;
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Erreur de lecture';
-          await cleanupUploadSession(uploadId);
+        }
+
+        const buildId = generateBuildId();
+        const version = await getNextVersionDurable(session.projectId);
+        const archivePath = getQueuedArchivePath(buildId);
+        if (!archivePath) {
           res.status(500).json({
             errorCode: 'storage_error',
             errorOrigin: 'storage',
-            error: `Impossible de téléverser l’archive assemblée : ${msg}`,
+            error: 'Impossible de réserver un emplacement sécurisé pour l’archive.',
           });
           return;
         }
-      }
 
-      const record = await enqueueArchiveBuildRecord(req, {
-        buildId,
-        projectId: session.projectId,
-        projectTitle: session.projectTitle,
-        version,
-        safeFileName: session.fileName,
-        archiveSize: totalWritten,
-        archivePath,
-        allowStatic: session.allowStatic,
-      });
-      await cleanupUploadSession(uploadId);
-      res.status(202).json(record);
+        const sessionDir = getUploadSessionDir(uploadId);
+        const sha256Hash = crypto.createHash('sha256');
+        let totalWritten = 0;
+        let firstFour: Buffer = Buffer.alloc(0);
+        let outFd: number | null = null;
+        try {
+          ensureStorageDirs();
+          outFd = fs.openSync(archivePath, 'w');
+          for (let i = 0; i < session.totalChunks; i += 1) {
+            let partBuf: Buffer | null = null;
+            if (isDurableStorageConfigured()) {
+              partBuf = await downloadStorageObject(getArchivesBucket(), chunkStorageKey(uploadId, i));
+            } else if (sessionDir) {
+              const partPath = resolveConfinedPath(sessionDir, `chunk_${i}.part`);
+              if (partPath && fs.existsSync(partPath)) {
+                partBuf = fs.readFileSync(partPath);
+              }
+            }
+            if (!partBuf) {
+              throw new Error(`Segment ${i + 1} introuvable dans le stockage.`);
+            }
+            if (i === 0) {
+              firstFour = Buffer.from(partBuf.subarray(0, 4));
+            }
+            totalWritten += partBuf.length;
+            if (totalWritten > MAX_ARCHIVE_BYTES) {
+              throw new Error('Archive assemblée dépassant la limite autorisée.');
+            }
+            sha256Hash.update(partBuf);
+            fs.writeSync(outFd, partBuf);
+          }
+          fs.closeSync(outFd);
+          outFd = null;
+        } catch (err) {
+          if (outFd !== null) {
+            try { fs.closeSync(outFd); } catch { /* ignore */ }
+          }
+          try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+          // Keep session chunks on transient storage error so admin can retry complete without re-uploading!
+          const msg = err instanceof Error ? err.message : 'Erreur d’assemblage';
+          recordServerError('upload-assemble', msg);
+          res.status(502).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            error: `Échec de l’assemblage de l’archive : ${msg} (vos segments sont conservés pour une nouvelle tentative).`,
+          });
+          return;
+        }
+
+        const archiveSha256 = sha256Hash.digest('hex');
+
+        if (totalWritten !== session.totalSize || !isZipMagicBytes(firstFour)) {
+          try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+          await cleanupUploadSession(uploadId);
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'archive',
+            error: !isZipMagicBytes(firstFour)
+              ? 'Le fichier envoyé n’est pas une archive ZIP valide (signature binaire incorrecte).'
+              : 'Archive incomplète après assemblage. Veuillez relancer l’importation.',
+          });
+          return;
+        }
+
+        if (session.expectedSha256 && session.expectedSha256 !== archiveSha256) {
+          try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+          res.status(400).json({
+            errorCode: 'invalid_archive',
+            errorOrigin: 'archive',
+            error: 'Contrôle d’intégrité SHA-256 échoué après assemblage (fichier altéré durant le transfert).',
+          });
+          return;
+        }
+
+        const storageKey = queuedArchiveStorageKey(buildId);
+        let storageVerified = false;
+        if (isDurableStorageConfigured()) {
+          const bucket = getArchivesBucket();
+          // Stream via TUS 6 MB chunks for large archives (zero 65 MB RAM spike)
+          const uploadRes =
+            totalWritten > TUS_THRESHOLD_BYTES
+              ? await uploadStorageFileTus(bucket, storageKey, archivePath, 'application/zip')
+              : await uploadStorageObjectDetailed(
+                  bucket,
+                  storageKey,
+                  fs.readFileSync(archivePath),
+                  'application/zip',
+                  45_000,
+                );
+          if (!uploadRes.ok) {
+            try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+            // Preserve uploaded chunks so the user can retry after fixing bucket/plan/network
+            res.status(mapStorageOpToHttpStatus(uploadRes)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: uploadRes.code || 'storage_error',
+              error:
+                uploadRes.message ||
+                'Échec de sauvegarde durable de l’archive assemblée dans Supabase Storage.',
+            });
+            return;
+          }
+
+          const integrity = await verifyStorageObjectIntegrity(bucket, storageKey, totalWritten, true);
+          if (!integrity.ok) {
+            try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+            res.status(mapStorageOpToHttpStatus(integrity)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: integrity.code || 'integrity_mismatch',
+              error:
+                integrity.message ||
+                'L’archive a été envoyée mais son intégrité n’a pas pu être confirmée dans Supabase Storage.',
+            });
+            return;
+          }
+          storageVerified = true;
+        }
+
+        const record = await enqueueArchiveBuildRecord(req, {
+          buildId,
+          projectId: session.projectId,
+          projectTitle: session.projectTitle,
+          version,
+          safeFileName: session.fileName,
+          archiveSize: totalWritten,
+          archivePath,
+          allowStatic: session.allowStatic,
+          archiveSha256,
+          archiveStorageKey: isDurableStorageConfigured() ? storageKey : undefined,
+          storageVerified,
+        });
+        await cleanupUploadSession(uploadId);
+        res.status(202).json(record);
+      } catch (err) {
+        sendRouteError(res, err, 'Erreur lors de l’assemblage final de l’archive.');
+      }
     },
   );
 
@@ -2653,51 +3276,79 @@ export function registerPlatformApp(
         return;
       }
 
-      if (isDurableStorageConfigured()) {
-        const uploaded = await uploadStorageObject(
-          getArchivesBucket(),
-          queuedArchiveStorageKey(buildId),
-          rawBuffer,
-          'application/zip',
-          60_000,
-        );
-        if (!uploaded) {
-          res.status(502).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: 'Échec de sauvegarde durable de l’archive dans Supabase Storage.',
-          });
-          return;
-        }
-      }
-
       try {
-        ensureStorageDirs();
-        fs.writeFileSync(archivePath, rawBuffer);
-      } catch (err) {
-        if (!isDurableStorageConfigured()) {
-          const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
-          recordServerError('upload-storage', msg);
-          res.status(500).json({
-            errorCode: 'storage_error',
-            errorOrigin: 'storage',
-            error: `Échec de l’écriture de l’archive sur le disque serveur : ${msg}`,
-          });
-          return;
-        }
-      }
+        const archiveSha256 = crypto.createHash('sha256').update(rawBuffer).digest('hex');
+        const storageKey = queuedArchiveStorageKey(buildId);
+        let storageVerified = false;
 
-      const record = await enqueueArchiveBuildRecord(req, {
-        buildId,
-        projectId: meta.projectId,
-        projectTitle: meta.projectTitle,
-        version,
-        safeFileName: meta.safeFileName,
-        archiveSize: rawBuffer.length,
-        archivePath,
-        allowStatic: meta.allowStatic,
-      });
-      res.status(202).json(record);
+        if (isDurableStorageConfigured()) {
+          const bucket = getArchivesBucket();
+          const uploadRes = await uploadStorageObjectDetailed(
+            bucket,
+            storageKey,
+            rawBuffer,
+            'application/zip',
+            45_000,
+          );
+          if (!uploadRes.ok) {
+            res.status(mapStorageOpToHttpStatus(uploadRes)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: uploadRes.code || 'storage_error',
+              error:
+                uploadRes.message ||
+                'Échec de sauvegarde durable de l’archive dans Supabase Storage.',
+            });
+            return;
+          }
+          const integrity = await verifyStorageObjectIntegrity(bucket, storageKey, rawBuffer.length, true);
+          if (!integrity.ok) {
+            res.status(mapStorageOpToHttpStatus(integrity)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: integrity.code || 'integrity_mismatch',
+              error:
+                integrity.message ||
+                'L’archive envoyée n’a pas pu être vérifiée dans Supabase Storage.',
+            });
+            return;
+          }
+          storageVerified = true;
+        }
+
+        try {
+          ensureStorageDirs();
+          fs.writeFileSync(archivePath, rawBuffer);
+        } catch (err) {
+          if (!isDurableStorageConfigured()) {
+            const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
+            recordServerError('upload-storage', msg);
+            res.status(500).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              error: `Échec de l’écriture de l’archive sur le disque serveur : ${msg}`,
+            });
+            return;
+          }
+        }
+
+        const record = await enqueueArchiveBuildRecord(req, {
+          buildId,
+          projectId: meta.projectId,
+          projectTitle: meta.projectTitle,
+          version,
+          safeFileName: meta.safeFileName,
+          archiveSize: rawBuffer.length,
+          archivePath,
+          allowStatic: meta.allowStatic,
+          archiveSha256,
+          archiveStorageKey: isDurableStorageConfigured() ? storageKey : undefined,
+          storageVerified,
+        });
+        res.status(202).json(record);
+      } catch (err) {
+        sendRouteError(res, err, 'Erreur lors de la sauvegarde de l’archive.');
+      }
     },
   );
 
@@ -2725,60 +3376,72 @@ export function registerPlatformApp(
         });
         return;
       }
-      const archivePath = getQueuedArchivePath(buildId);
-      const localExists = Boolean(archivePath && fs.existsSync(archivePath));
-      let archiveAvailable = localExists;
-      if (!localExists && archivePath && isDurableStorageConfigured()) {
-        archiveAvailable = await ensureRemoteObjectLocal(
-          getArchivesBucket(),
-          queuedArchiveStorageKey(buildId),
+      try {
+        const archivePath = getQueuedArchivePath(buildId);
+        const storageKey = build.archiveStorageKey || queuedArchiveStorageKey(buildId);
+        const localExists = Boolean(archivePath && fs.existsSync(archivePath));
+        let archiveAvailable = localExists;
+
+        if (!localExists && isDurableStorageConfigured()) {
+          if (isExternalWorkerConfigured() || isVercelServerless) {
+            // Verify archive remotely without downloading up to 65 MB into Vercel RAM/tmp!
+            const remoteCheck = await verifyStorageObjectIntegrity(getArchivesBucket(), storageKey, build.archiveSize, true);
+            archiveAvailable = remoteCheck.ok;
+          } else if (archivePath) {
+            archiveAvailable = await ensureRemoteObjectLocal(
+              getArchivesBucket(),
+              storageKey,
+              archivePath,
+            );
+          }
+        }
+        if (!archivePath || !archiveAvailable) {
+          res.status(410).json({
+            errorCode: 'storage_error',
+            errorOrigin: 'storage',
+            error: 'Archive source expirée ou introuvable. Réimportez le fichier ZIP.',
+          });
+          return;
+        }
+
+        const now = new Date().toISOString();
+        const allowStatic = req.headers['x-allow-static'] === '1' || build.mode === 'static';
+        const existingJob = await getQueueJobWithHydration(buildId);
+        const job: BuildQueueJob = {
+          buildId,
+          projectId: build.projectId,
+          version: build.version,
           archivePath,
-        );
-      }
-      if (!archivePath || !archiveAvailable) {
-        res.status(410).json({
-          errorCode: 'storage_error',
-          errorOrigin: 'storage',
-          error: 'Archive source expirée ou introuvable. Réimportez le fichier ZIP.',
-        });
-        return;
-      }
+          allowStaticWithoutPackageJson: allowStatic,
+          status: 'queued',
+          attempts: 0,
+          maxAttempts: existingJob?.maxAttempts ?? MAX_BUILD_ATTEMPTS,
+          createdAt: existingJob?.createdAt ?? now,
+          updatedAt: now,
+        };
+        await persistQueueJob(job);
+        const updated = (await persistBuildUpdate(buildId, {
+          buildStatus: 'queued',
+          errorCode: undefined,
+          errorOrigin: undefined,
+          errorMessage: undefined,
+          canRetry: true,
+          logs: [
+            ...build.logs,
+            {
+              ts: now,
+              stage: 'queue',
+              level: 'info',
+              message: 'Nouvelle tentative demandée manuellement : tâche replacée en file d’attente.',
+            },
+          ],
+        }))!;
 
-      const now = new Date().toISOString();
-      const allowStatic = req.headers['x-allow-static'] === '1' || build.mode === 'static';
-      const existingJob = await getQueueJobWithHydration(buildId);
-      const job: BuildQueueJob = {
-        buildId,
-        projectId: build.projectId,
-        version: build.version,
-        archivePath,
-        allowStaticWithoutPackageJson: allowStatic,
-        status: 'queued',
-        attempts: 0,
-        maxAttempts: existingJob?.maxAttempts ?? MAX_BUILD_ATTEMPTS,
-        createdAt: existingJob?.createdAt ?? now,
-        updatedAt: now,
-      };
-      await persistQueueJob(job);
-      const updated = (await persistBuildUpdate(buildId, {
-        buildStatus: 'queued',
-        errorCode: undefined,
-        errorOrigin: undefined,
-        errorMessage: undefined,
-        canRetry: true,
-        logs: [
-          ...build.logs,
-          {
-            ts: now,
-            stage: 'queue',
-            level: 'info',
-            message: 'Nouvelle tentative demandée manuellement : tâche replacée en file d’attente.',
-          },
-        ],
-      }))!;
-
-      const finalRecord = await triggerBuildExecution(req, job, updated);
-      res.status(202).json(finalRecord);
+        const finalRecord = await triggerBuildExecution(req, job, updated);
+        res.status(202).json(finalRecord);
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de relancer la compilation.');
+      }
     },
   );
 
@@ -2792,27 +3455,40 @@ export function registerPlatformApp(
   // ---------- Builds CRUD & Publishing ----------
 
   app.get('/api/builds', adminApiLimiter, requireAdmin, async (req: Request, res: Response) => {
-    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
-    if (projectId && !isValidId(projectId)) {
-      res.status(400).json({ error: 'Identifiant de projet invalide.' });
-      return;
+    try {
+      const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+      if (projectId && !isValidId(projectId)) {
+        res.status(400).json({ error: 'Identifiant de projet invalide.' });
+        return;
+      }
+      await checkAndRecoverStaleJobs();
+      const builds = await listBuildsWithHydration(projectId);
+      res.json(builds);
+    } catch (err) {
+      sendRouteError(res, err, 'Impossible de récupérer la liste des builds.');
     }
-    const builds = await listBuildsWithHydration(projectId);
-    res.json(builds);
   });
 
   app.get('/api/builds/:buildId', adminApiLimiter, requireAdmin, async (req: Request, res: Response) => {
-    const buildId = req.params.buildId;
-    if (!isValidId(buildId)) {
-      res.status(400).json({ error: 'Identifiant de build invalide.' });
-      return;
+    try {
+      const buildId = req.params.buildId;
+      if (!isValidId(buildId)) {
+        res.status(400).json({ error: 'Identifiant de build invalide.' });
+        return;
+      }
+      const job = await getQueueJobWithHydration(buildId);
+      if (job) {
+        await checkAndRecoverStaleJobs([job]);
+      }
+      const build = await getBuildWithHydration(buildId);
+      if (!build) {
+        res.status(404).json({ error: 'Build introuvable.' });
+        return;
+      }
+      res.json(build);
+    } catch (err) {
+      sendRouteError(res, err, 'Impossible de récupérer ce build.');
     }
-    const build = await getBuildWithHydration(buildId);
-    if (!build) {
-      res.status(404).json({ error: 'Build introuvable.' });
-      return;
-    }
-    res.json(build);
   });
 
   app.post(
@@ -2831,119 +3507,123 @@ export function registerPlatformApp(
         res.status(404).json({ errorCode: 'publish_error', error: 'Build introuvable.' });
         return;
       }
-      const ready = await ensureBuildOutputLocal(build);
-      if (!ready.ok) {
-        res.status(409).json({
-          errorCode: 'publish_error',
-          error:
-            build.buildStatus === 'failed'
-              ? 'Impossible de publier ce projet : la compilation a échoué.'
-              : 'Impossible de publier ce projet : la compilation n’est pas terminée ou le fichier d’entrée est absent.',
-        });
-        return;
-      }
-
-      const now = new Date().toISOString();
-      const projectBuilds = await listBuildsWithHydration(build.projectId);
-      for (const prev of projectBuilds) {
-        if (prev.id !== build.id && prev.publishStatus === 'published') {
-          await persistBuildUpdate(prev.id, { publishStatus: 'unpublished' });
+      try {
+        const ready = await ensureBuildOutputLocal(build);
+        if (!ready.ok) {
+          res.status(409).json({
+            errorCode: 'publish_error',
+            error:
+              build.buildStatus === 'failed'
+                ? 'Impossible de publier ce projet : la compilation a échoué.'
+                : 'Impossible de publier ce projet : la compilation n’est pas terminée ou le fichier d’entrée est absent.',
+          });
+          return;
         }
+
+        const now = new Date().toISOString();
+        const projectBuilds = await listBuildsWithHydration(build.projectId);
+        for (const prev of projectBuilds) {
+          if (prev.id !== build.id && prev.publishStatus === 'published') {
+            await persistBuildUpdate(prev.id, { publishStatus: 'unpublished' });
+          }
+        }
+
+        const updated = (await persistBuildUpdate(build.id, {
+          publishStatus: 'published',
+          publishedAt: now,
+          logs: [
+            ...build.logs,
+            {
+              ts: now,
+              stage: 'publish',
+              level: 'info',
+              message: `Build v${build.version} publié et accessible via ${build.previewUrl}`,
+            },
+          ],
+        }))!;
+
+        const body = (req.body ?? {}) as Partial<SharedProjectSnapshot>;
+        const existingSnap = await getSharedProjectWithHydration(build.projectId);
+        const snapshot: SharedProjectSnapshot = {
+          id: build.projectId,
+          title: String(body.title || existingSnap?.title || build.detectedTitle || build.projectTitle).slice(0, 120),
+          subtitle: String(
+            body.subtitle ||
+              existingSnap?.subtitle ||
+              `${build.framework === 'vite-react' ? 'React · Vite' : build.framework}`,
+          ).slice(0, 120),
+          category: String(body.category || existingSnap?.category || 'Productivité'),
+          type: body.type === 'website' ? 'website' : existingSnap?.type ?? 'application',
+          artworkKey: String(body.artworkKey || existingSnap?.artworkKey || 'gestionPwa'),
+          description: String(
+            body.description ||
+              existingSnap?.description ||
+              build.detectedDescription ||
+              `Projet compilé avec succès (${build.detectedTechStack.join(', ') || build.framework}).`,
+          ).slice(0, 4000),
+          objectives: String(
+            body.objectives || existingSnap?.objectives || 'Application réelle compilée et hébergée par KING.',
+          ).slice(0, 2000),
+          features:
+            Array.isArray(body.features) && body.features.length > 0
+              ? body.features.map((f) => String(f)).slice(0, 20)
+              : existingSnap?.features ?? ['Build réel isolé', 'Ressources préservées', 'Preview multi-appareils'],
+          techStack:
+            Array.isArray(body.techStack) && body.techStack.length > 0
+              ? body.techStack.map((t) => String(t)).slice(0, 10)
+              : build.detectedTechStack.length > 0
+                ? build.detectedTechStack
+                : ['React', 'TypeScript', 'Vite'],
+          promptText: String(body.promptText || existingSnap?.promptText || ''),
+          codeSnippet: String(body.codeSnippet || existingSnap?.codeSnippet || ''),
+          hasDemo: true,
+          demoType: String(body.demoType || existingSnap?.demoType || 'gestionPwa'),
+          demoUrl: updated.previewUrl ?? undefined,
+          demoAccessMode: body.demoAccessMode || existingSnap?.demoAccessMode || 'everyone',
+          allowedDemoUserIds: Array.isArray(body.allowedDemoUserIds)
+            ? body.allowedDemoUserIds.map(String)
+            : existingSnap?.allowedDemoUserIds ?? [],
+          allowDownload:
+            typeof body.allowDownload === 'boolean'
+              ? body.allowDownload
+              : existingSnap?.allowDownload ?? true,
+          isPublished: true,
+          status: body.status || existingSnap?.status || 'completed',
+          linkedClientId: body.linkedClientId ?? existingSnap?.linkedClientId,
+          linkedClientName: body.linkedClientName ?? existingSnap?.linkedClientName,
+          linkedRequestId: body.linkedRequestId ?? existingSnap?.linkedRequestId,
+          createdAt: existingSnap?.createdAt || updated.createdAt,
+          updatedAt: now,
+          archived: false,
+          baseLikes: existingSnap?.baseLikes ?? 0,
+          buildId: updated.id,
+          buildVersion: updated.version,
+          buildStatus: updated.buildStatus,
+          publishStatus: 'published',
+          previewUrl: updated.previewUrl!,
+          lastBuiltAt: updated.lastBuiltAt,
+          framework: updated.framework,
+          packageManager: updated.packageManager,
+          hasSourceArchive: Boolean(updated.hasSourceArchive),
+          sourceFileCount: updated.sourceStats?.totalFiles ?? 0,
+        };
+        await persistSharedProject(snapshot);
+
+        recordSecurityEvent({
+          eventType: 'admin_action',
+          userId: req.authCtx?.userId,
+          userEmail: req.authCtx?.email,
+          ip: getClientIp(req),
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 5,
+          decision: 'allowed',
+          reason: `Publication du projet ${snapshot.id} (build ${updated.id}, v${updated.version}).`,
+        });
+        res.json({ build: updated, project: snapshot });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de publier ce build.');
       }
-
-      const updated = (await persistBuildUpdate(build.id, {
-        publishStatus: 'published',
-        publishedAt: now,
-        logs: [
-          ...build.logs,
-          {
-            ts: now,
-            stage: 'publish',
-            level: 'info',
-            message: `Build v${build.version} publié et accessible via ${build.previewUrl}`,
-          },
-        ],
-      }))!;
-
-      const body = (req.body ?? {}) as Partial<SharedProjectSnapshot>;
-      const existingSnap = await getSharedProjectWithHydration(build.projectId);
-      const snapshot: SharedProjectSnapshot = {
-        id: build.projectId,
-        title: String(body.title || existingSnap?.title || build.detectedTitle || build.projectTitle).slice(0, 120),
-        subtitle: String(
-          body.subtitle ||
-            existingSnap?.subtitle ||
-            `${build.framework === 'vite-react' ? 'React · Vite' : build.framework}`,
-        ).slice(0, 120),
-        category: String(body.category || existingSnap?.category || 'Productivité'),
-        type: body.type === 'website' ? 'website' : existingSnap?.type ?? 'application',
-        artworkKey: String(body.artworkKey || existingSnap?.artworkKey || 'gestionPwa'),
-        description: String(
-          body.description ||
-            existingSnap?.description ||
-            build.detectedDescription ||
-            `Projet compilé avec succès (${build.detectedTechStack.join(', ') || build.framework}).`,
-        ).slice(0, 4000),
-        objectives: String(
-          body.objectives || existingSnap?.objectives || 'Application réelle compilée et hébergée par KING.',
-        ).slice(0, 2000),
-        features:
-          Array.isArray(body.features) && body.features.length > 0
-            ? body.features.map((f) => String(f)).slice(0, 20)
-            : existingSnap?.features ?? ['Build réel isolé', 'Ressources préservées', 'Preview multi-appareils'],
-        techStack:
-          Array.isArray(body.techStack) && body.techStack.length > 0
-            ? body.techStack.map((t) => String(t)).slice(0, 10)
-            : build.detectedTechStack.length > 0
-              ? build.detectedTechStack
-              : ['React', 'TypeScript', 'Vite'],
-        promptText: String(body.promptText || existingSnap?.promptText || ''),
-        codeSnippet: String(body.codeSnippet || existingSnap?.codeSnippet || ''),
-        hasDemo: true,
-        demoType: String(body.demoType || existingSnap?.demoType || 'gestionPwa'),
-        demoUrl: updated.previewUrl ?? undefined,
-        demoAccessMode: body.demoAccessMode || existingSnap?.demoAccessMode || 'everyone',
-        allowedDemoUserIds: Array.isArray(body.allowedDemoUserIds)
-          ? body.allowedDemoUserIds.map(String)
-          : existingSnap?.allowedDemoUserIds ?? [],
-        allowDownload:
-          typeof body.allowDownload === 'boolean'
-            ? body.allowDownload
-            : existingSnap?.allowDownload ?? true,
-        isPublished: true,
-        status: body.status || existingSnap?.status || 'completed',
-        linkedClientId: body.linkedClientId ?? existingSnap?.linkedClientId,
-        linkedClientName: body.linkedClientName ?? existingSnap?.linkedClientName,
-        linkedRequestId: body.linkedRequestId ?? existingSnap?.linkedRequestId,
-        createdAt: existingSnap?.createdAt || updated.createdAt,
-        updatedAt: now,
-        archived: false,
-        baseLikes: existingSnap?.baseLikes ?? 0,
-        buildId: updated.id,
-        buildVersion: updated.version,
-        buildStatus: updated.buildStatus,
-        publishStatus: 'published',
-        previewUrl: updated.previewUrl!,
-        lastBuiltAt: updated.lastBuiltAt,
-        framework: updated.framework,
-        packageManager: updated.packageManager,
-        hasSourceArchive: Boolean(updated.hasSourceArchive),
-        sourceFileCount: updated.sourceStats?.totalFiles ?? 0,
-      };
-      await persistSharedProject(snapshot);
-
-      recordSecurityEvent({
-        eventType: 'admin_action',
-        userId: req.authCtx?.userId,
-        userEmail: req.authCtx?.email,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 5,
-        decision: 'allowed',
-        reason: `Publication du projet ${snapshot.id} (build ${updated.id}, v${updated.version}).`,
-      });
-      res.json({ build: updated, project: snapshot });
     },
   );
 
@@ -2953,38 +3633,42 @@ export function registerPlatformApp(
     adminApiLimiter,
     requireAdmin,
     async (req: Request, res: Response) => {
-      const buildId = req.params.buildId;
-      if (!isValidId(buildId)) {
-        res.status(400).json({ errorCode: 'publish_error', error: 'Identifiant de build invalide.' });
-        return;
-      }
-      const build = await getBuildWithHydration(buildId);
-      if (!build) {
-        res.status(404).json({ errorCode: 'publish_error', error: 'Build introuvable.' });
-        return;
-      }
-      const updated = (await persistBuildUpdate(build.id, { publishStatus: 'unpublished' }))!;
-      const existingSnap = await getSharedProjectWithHydration(build.projectId);
-      if (existingSnap && existingSnap.buildId === build.id) {
-        await persistSharedProject({
-          ...existingSnap,
-          isPublished: false,
-          publishStatus: 'unpublished',
-          updatedAt: new Date().toISOString(),
+      try {
+        const buildId = req.params.buildId;
+        if (!isValidId(buildId)) {
+          res.status(400).json({ errorCode: 'publish_error', error: 'Identifiant de build invalide.' });
+          return;
+        }
+        const build = await getBuildWithHydration(buildId);
+        if (!build) {
+          res.status(404).json({ errorCode: 'publish_error', error: 'Build introuvable.' });
+          return;
+        }
+        const updated = (await persistBuildUpdate(build.id, { publishStatus: 'unpublished' }))!;
+        const existingSnap = await getSharedProjectWithHydration(build.projectId);
+        if (existingSnap && existingSnap.buildId === build.id) {
+          await persistSharedProject({
+            ...existingSnap,
+            isPublished: false,
+            publishStatus: 'unpublished',
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        recordSecurityEvent({
+          eventType: 'admin_action',
+          userId: req.authCtx?.userId,
+          userEmail: req.authCtx?.email,
+          ip: getClientIp(req),
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 5,
+          decision: 'allowed',
+          reason: `Dépublication du build ${build.id}.`,
         });
+        res.json({ build: updated });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de dépublier ce build.');
       }
-      recordSecurityEvent({
-        eventType: 'admin_action',
-        userId: req.authCtx?.userId,
-        userEmail: req.authCtx?.email,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 5,
-        decision: 'allowed',
-        reason: `Dépublication du build ${build.id}.`,
-      });
-      res.json({ build: updated });
     },
   );
 
@@ -2994,45 +3678,59 @@ export function registerPlatformApp(
     adminApiLimiter,
     requireAdmin,
     async (req: Request, res: Response) => {
-      const buildId = req.params.buildId;
-      if (!isValidId(buildId)) {
-        res.status(400).json({ error: 'Identifiant de build invalide.' });
-        return;
+      try {
+        const buildId = req.params.buildId;
+        if (!isValidId(buildId)) {
+          res.status(400).json({ error: 'Identifiant de build invalide.' });
+          return;
+        }
+        const build = await getBuildWithHydration(buildId);
+        if (!build) {
+          res.status(404).json({ error: 'Build introuvable.' });
+          return;
+        }
+        if (isDurableStorageConfigured()) {
+          const [delBuild, delJob] = await Promise.all([
+            deleteBuildDbDetailed(buildId),
+            deleteQueueJobDbDetailed(buildId),
+            deleteStorageObjects(getArchivesBucket(), [
+              build.archiveStorageKey || queuedArchiveStorageKey(buildId),
+              buildSourceArchiveStorageKey(build.projectId, build.version),
+            ]),
+            deleteStoragePrefix(getBuildsBucket(), buildOutputStoragePrefix(build.projectId, build.version)),
+            deleteStoragePrefix(getBuildsBucket(), `sources/${build.projectId}/v${build.version}`),
+          ]);
+          if (!delBuild.ok) {
+            throw new PersistenceError(
+              delBuild.message || 'Impossible de supprimer le build dans Supabase PostgreSQL.',
+              delBuild.code || 'db_error',
+              mapStorageOpToHttpStatus(delBuild),
+            );
+          }
+          if (!delJob.ok) {
+            recordServerError(`delete-job:${buildId}`, delJob.message || 'Échec suppression tâche');
+          }
+        }
+        deleteBuildFilesAndRecord(buildId);
+        const snap = await getSharedProjectWithHydration(build.projectId);
+        if (snap && snap.buildId === buildId) {
+          await removeSharedProject(build.projectId);
+        }
+        recordSecurityEvent({
+          eventType: 'admin_action',
+          userId: req.authCtx?.userId,
+          userEmail: req.authCtx?.email,
+          ip: getClientIp(req),
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 15,
+          decision: 'allowed',
+          reason: `Suppression du build ${buildId} (projet ${build.projectId}).`,
+        });
+        res.json({ ok: true });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de supprimer ce build.');
       }
-      const build = await getBuildWithHydration(buildId);
-      if (!build) {
-        res.status(404).json({ error: 'Build introuvable.' });
-        return;
-      }
-      deleteBuildFilesAndRecord(buildId);
-      if (isDurableStorageConfigured()) {
-        await Promise.all([
-          deleteBuildDb(buildId),
-          deleteQueueJobDb(buildId),
-          deleteStorageObjects(getArchivesBucket(), [
-            queuedArchiveStorageKey(buildId),
-            buildSourceArchiveStorageKey(build.projectId, build.version),
-          ]),
-          deleteStoragePrefix(getBuildsBucket(), buildOutputStoragePrefix(build.projectId, build.version)),
-          deleteStoragePrefix(getBuildsBucket(), `sources/${build.projectId}/v${build.version}`),
-        ]);
-      }
-      const snap = await getSharedProjectWithHydration(build.projectId);
-      if (snap && snap.buildId === buildId) {
-        await removeSharedProject(build.projectId);
-      }
-      recordSecurityEvent({
-        eventType: 'admin_action',
-        userId: req.authCtx?.userId,
-        userEmail: req.authCtx?.email,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 15,
-        decision: 'allowed',
-        reason: `Suppression du build ${buildId} (projet ${build.projectId}).`,
-      });
-      res.json({ ok: true });
     },
   );
 
@@ -3125,8 +3823,12 @@ export function registerPlatformApp(
         hasSourceArchive: Boolean(build.hasSourceArchive ?? existing?.hasSourceArchive),
         sourceFileCount: build.sourceStats?.totalFiles ?? existing?.sourceFileCount ?? 0,
       };
-      await persistSharedProject(updated);
-      res.json(updated);
+      try {
+        await persistSharedProject(updated);
+        res.json(updated);
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible d’enregistrer le projet partagé.');
+      }
     },
   );
 
@@ -3136,24 +3838,28 @@ export function registerPlatformApp(
     adminApiLimiter,
     requireAdmin,
     async (req: Request, res: Response) => {
-      const projectId = req.params.projectId;
-      if (!isValidId(projectId)) {
-        res.status(400).json({ error: 'Identifiant invalide.' });
-        return;
+      try {
+        const projectId = req.params.projectId;
+        if (!isValidId(projectId)) {
+          res.status(400).json({ error: 'Identifiant invalide.' });
+          return;
+        }
+        await removeSharedProject(projectId);
+        recordSecurityEvent({
+          eventType: 'admin_action',
+          userId: req.authCtx?.userId,
+          userEmail: req.authCtx?.email,
+          ip: getClientIp(req),
+          endpoint: req.path,
+          method: req.method,
+          riskScore: 15,
+          decision: 'allowed',
+          reason: `Suppression du projet partagé ${projectId}.`,
+        });
+        res.json({ ok: true });
+      } catch (err) {
+        sendRouteError(res, err, 'Impossible de supprimer le projet partagé.');
       }
-      await removeSharedProject(projectId);
-      recordSecurityEvent({
-        eventType: 'admin_action',
-        userId: req.authCtx?.userId,
-        userEmail: req.authCtx?.email,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 15,
-        decision: 'allowed',
-        reason: `Suppression du projet partagé ${projectId}.`,
-      });
-      res.json({ ok: true });
     },
   );
 

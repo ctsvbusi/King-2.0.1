@@ -117,6 +117,9 @@ export interface BuildRecord {
   version: number;
   fileName: string;
   archiveSize: number;
+  archiveSha256?: string;
+  archiveStorageKey?: string;
+  storageVerified?: boolean;
   mode: 'compiled' | 'static';
   framework: FrameworkKind;
   packageManager: PackageManagerKind;
@@ -216,6 +219,17 @@ export interface ServerDiagnostics {
     publishedProjects: number;
     totalBytes: number;
     warning: string | null;
+    archivesBucket?: string;
+    buildsBucket?: string;
+    storageChecks?: {
+      archivesBucketOk: boolean;
+      archivesBucketCode?: string;
+      buildsBucketOk: boolean;
+      buildsBucketCode?: string;
+      tables: Record<string, { ok: boolean; code?: string }>;
+    };
+    planSizeLimitNote?: string;
+    callbackUrlWarning?: string | null;
   };
   lastServerError: ServerErrorRecord | null;
   latestBuild: {

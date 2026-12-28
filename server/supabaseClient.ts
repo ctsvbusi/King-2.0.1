@@ -43,7 +43,7 @@ export function validateSupabaseUrl(rawUrl: string): { ok: boolean; normalized?:
 
   const host = parsed.hostname.toLowerCase();
   const isLocalLoopback = host === '127.0.0.1' || host === 'localhost';
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd = process.env.NODE_ENV === 'production' || process.env.VERCEL === '1';
 
   if (BLOCKED_HOST_PATTERNS.some((re) => re.test(host))) {
     return { ok: false, reason: 'blocked_private_or_metadata_host' };
@@ -90,7 +90,14 @@ export function getSupabaseStatus(): SupabaseStatus {
     urlValidReason: urlCheck.ok ? undefined : urlCheck.reason,
     hasServiceRoleKey: serviceRoleKey.length > 20,
     hasAnonKey: anonKey.length > 20,
-    storageBucketConfigured: Boolean((process.env.SUPABASE_STORAGE_BUCKET || '').trim()),
+    storageBucketConfigured: Boolean(
+      (
+        process.env.SUPABASE_ARCHIVES_BUCKET ||
+        process.env.SUPABASE_BUILDS_BUCKET ||
+        process.env.SUPABASE_STORAGE_BUCKET ||
+        ''
+      ).trim(),
+    ),
   };
 }
 

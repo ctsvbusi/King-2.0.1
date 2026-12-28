@@ -1420,6 +1420,10 @@ export async function runProjectBuild(
     try {
       fs.rmSync(finalStorageDir, { recursive: true, force: true });
       copyDirRecursive(builtDir, finalStorageDir);
+      const copiedEntry = path.join(finalStorageDir, 'index.html');
+      if (!fs.existsSync(copiedEntry) || fs.statSync(copiedEntry).size === 0) {
+        throw new Error('Fichier index.html manquant ou vide après copie vers le stockage.');
+      }
     } catch (err) {
       const detail = err instanceof Error ? err.message : 'Erreur d’écriture disque';
       throw new BuildStageError('storage_error', 'storage', `Erreur de stockage des fichiers compilés : ${detail}`, 'storage');
