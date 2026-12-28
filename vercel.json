@@ -13,7 +13,15 @@
       "destination": "/api/index"
     },
     {
-      "source": "/((?!api/|assets/|src/|favicon|pwa-|apple-touch-icon|manifest\\.webmanifest|sw\\.js|offline\\.html).*)",
+      "source": "/previews/:buildId",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/previews/:buildId/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/((?!api/|previews/|assets/|src/|favicon|pwa-|apple-touch-icon|manifest\\.webmanifest|sw\\.js|offline\\.html).*)",
       "destination": "/index.html"
     }
   ]

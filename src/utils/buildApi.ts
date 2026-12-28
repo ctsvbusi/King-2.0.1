@@ -419,7 +419,7 @@ async function readApiResponse<T>(
   return parsed;
 }
 
-const CHUNKED_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const CHUNKED_UPLOAD_THRESHOLD_BYTES = Math.floor(3.5 * 1024 * 1024);
 const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
 
 function sleepMs(ms: number): Promise<void> {
