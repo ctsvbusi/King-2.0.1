@@ -229,6 +229,16 @@ export interface ServerDiagnostics {
     buildsBucket?: string;
     blobStorageConfigured?: boolean;
     blobStoreName?: string;
+    blobCheck?: {
+      ok: boolean;
+      code?: string;
+      message?: string;
+      authMode: 'read_write_token' | 'oidc' | 'none';
+      tokenStoreId: string | null;
+      envStoreId: string | null;
+      storeIdMatch: 'match' | 'mismatch' | 'store_id_unset' | 'invalid_token' | 'none';
+      webhookKeyConfigured: boolean;
+    };
     storageChecks?: {
       archivesBucketOk: boolean;
       archivesBucketCode?: string;

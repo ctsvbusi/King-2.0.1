@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   getBlobStoreName,
-  isVercelBlobConfigured,
   uploadBlobFileDetailed,
   uploadDirectoryToBlob,
+  validateBlobCredentials,
 } from '../server/blobStorage.ts';
 import type { BuildLogEntry, SourceTreeManifest } from '../server/buildTypes.ts';
 import { isValidId } from '../server/buildStore.ts';
@@ -286,8 +286,11 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (!isVercelBlobConfigured()) {
-    const msg = 'Secret BLOB_READ_WRITE_TOKEN absent dans le job de publication GitHub Actions.';
+  const blobDiag = validateBlobCredentials();
+  if (!blobDiag.ok) {
+    const msg =
+      blobDiag.message ||
+      'Secret BLOB_READ_WRITE_TOKEN absent ou invalide dans le job de publication GitHub Actions.';
     await postCallback(callbackOrigin, buildId, workerToken, {
       buildStatus: 'failed',
       errorCode: 'storage_error',
@@ -303,7 +306,8 @@ async function main(): Promise<void> {
   const outputPrefix = buildOutputStoragePrefix(projectId, version);
   const outUpload = await uploadDirectoryToBlob('builds', outputPrefix, distDir, getMimeType, 1500);
   if (outUpload.failed > 0 || outUpload.truncated || outUpload.uploaded === 0) {
-    const msg = `Échec du transfert des fichiers compilés vers Vercel Blob (${outUpload.uploaded} envoyés, ${outUpload.failed} échecs${outUpload.truncated ? ', tronqué' : ''}).`;
+    const detail = outUpload.firstErrorMessage ? ` Cause : ${outUpload.firstErrorMessage}` : '';
+    const msg = `Échec du transfert des fichiers compilés vers Vercel Blob (${outUpload.uploaded} envoyés, ${outUpload.failed} échecs${outUpload.truncated ? ', tronqué' : ''}).${detail}`;
     await postCallback(callbackOrigin, buildId, workerToken, {
       buildStatus: 'failed',
       errorCode: 'storage_error',

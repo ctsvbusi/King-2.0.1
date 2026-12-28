@@ -124,6 +124,7 @@ import {
   deleteBlobObjects,
   deleteBlobPrefix,
   downloadBlobObject,
+  downloadBlobObjectDetailed,
   downloadDirectoryFromBlob,
   ensureBlobObjectLocal,
   getBlobStoreName,
@@ -2596,6 +2597,18 @@ export function registerPlatformApp(
           buildsBucket: durable ? getBuildsBucket() : undefined,
           blobStorageConfigured: blobConfigured,
           blobStoreName: getBlobStoreName(),
+          blobCheck: blobHealth
+            ? {
+                ok: blobHealth.ok,
+                code: blobHealth.code,
+                message: blobHealth.message,
+                authMode: blobHealth.authMode,
+                tokenStoreId: blobHealth.tokenStoreId,
+                envStoreId: blobHealth.envStoreId,
+                storeIdMatch: blobHealth.storeIdMatch,
+                webhookKeyConfigured: blobHealth.webhookKeyConfigured,
+              }
+            : undefined,
           storageChecks: durableHealth
             ? {
                 archivesBucketOk: durableHealth.archivesBucketOk,
@@ -2684,8 +2697,37 @@ export function registerPlatformApp(
         res.sendFile(localPath);
         return;
       }
-      const buf = await downloadDualObject('archives', storageKey, build);
+      let buf: Buffer | null = null;
+      let blobAccessError: { status: number; code?: string; message?: string } | null = null;
+      const tryBlobFirst = preferredBlobOrder(build);
+      if (tryBlobFirst) {
+        const blobRes = await downloadBlobObjectDetailed('archives', storageKey);
+        if (blobRes.ok) {
+          buf = blobRes.buffer;
+        } else if (blobRes.error.code !== 'not_found') {
+          blobAccessError = blobRes.error;
+        }
+      }
+      if (!buf && isDurableStorageConfigured()) {
+        buf = await downloadStorageObject(getArchivesBucket(), storageKey);
+      }
+      if (!buf && !tryBlobFirst && isVercelBlobConfigured()) {
+        const blobRes = await downloadBlobObjectDetailed('archives', storageKey);
+        if (blobRes.ok) {
+          buf = blobRes.buffer;
+        } else if (blobRes.error.code !== 'not_found') {
+          blobAccessError = blobRes.error;
+        }
+      }
       if (!buf) {
+        if (blobAccessError) {
+          res.status(blobAccessError.status >= 400 ? blobAccessError.status : 502).json({
+            errorCode: 'storage_error',
+            storageErrorCode: blobAccessError.code || 'storage_error',
+            error: blobAccessError.message || 'Accès refusé à l’archive dans Vercel Blob.',
+          });
+          return;
+        }
         res.status(404).json({ error: 'Archive source introuvable dans le stockage durable.' });
         return;
       }

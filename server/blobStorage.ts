@@ -1,4 +1,15 @@
-import { del, get, head, list, put } from '@vercel/blob';
+import {
+  BlobAccessError,
+  BlobFileTooLargeError,
+  BlobNotFoundError,
+  BlobStoreNotFoundError,
+  BlobStoreSuspendedError,
+  del,
+  get,
+  head,
+  list,
+  put,
+} from '@vercel/blob';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,6 +19,11 @@ export interface BlobOpResult {
   status: number;
   code?:
     | 'not_configured'
+    | 'invalid_token_format'
+    | 'store_id_mismatch'
+    | 'store_not_found'
+    | 'store_suspended'
+    | 'oidc_env_not_allowed'
     | 'invalid_key'
     | 'invalid_archive'
     | 'file_too_large'
@@ -24,28 +40,214 @@ export interface BlobOpResult {
   sha256?: string;
 }
 
+export interface BlobCredentialsDiagnostic {
+  configured: boolean;
+  authMode: 'read_write_token' | 'oidc' | 'none';
+  storeName: string;
+  hasRawToken: boolean;
+  tokenHadQuotes: boolean;
+  tokenFormatValid: boolean;
+  tokenStoreId: string | null;
+  envStoreId: string | null;
+  storeIdMatch: 'match' | 'mismatch' | 'store_id_unset' | 'invalid_token' | 'none';
+  oidcAvailable: boolean;
+  webhookKeyConfigured: boolean;
+  ok: boolean;
+  code?: BlobOpResult['code'];
+  message?: string;
+}
+
 export interface BlobHealthReport {
   configured: boolean;
   ok: boolean;
   code?: BlobOpResult['code'];
   message?: string;
   storeName: string;
+  authMode: BlobCredentialsDiagnostic['authMode'];
+  tokenStoreId: string | null;
+  envStoreId: string | null;
+  storeIdMatch: BlobCredentialsDiagnostic['storeIdMatch'];
+  webhookKeyConfigured: boolean;
 }
 
 export const BLOB_ARCHIVES_PREFIX = 'archives';
 export const BLOB_BUILDS_PREFIX = 'builds-store';
 export const DEFAULT_BLOB_STORE_NAME = 'king-project-storage';
 
-export function getBlobToken(): string {
-  return (process.env.BLOB_READ_WRITE_TOKEN || '').trim();
+const RW_TOKEN_RE = /^vercel_blob_rw_([a-zA-Z0-9]+)_([a-zA-Z0-9_-]{10,})$/;
+
+function stripWrappingQuotes(raw: string): { value: string; hadQuotes: boolean } {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return { value: trimmed.slice(1, -1).trim(), hadQuotes: true };
+  }
+  return { value: trimmed, hadQuotes: false };
 }
 
-export function isVercelBlobConfigured(): boolean {
-  return getBlobToken().length >= 20;
+export function normalizeStoreId(raw: string | undefined | null): string | null {
+  const { value } = stripWrappingQuotes(String(raw || ''));
+  if (!value) return null;
+  return value.startsWith('store_') ? value.slice('store_'.length) : value;
+}
+
+export function parseStoreIdFromToken(token: string): string | null {
+  const m = token.match(RW_TOKEN_RE);
+  return m ? m[1] : null;
+}
+
+export function getBlobToken(): string {
+  const { value } = stripWrappingQuotes(process.env.BLOB_READ_WRITE_TOKEN || '');
+  return value;
+}
+
+export function getBlobStoreId(): string | null {
+  return normalizeStoreId(process.env.BLOB_STORE_ID);
 }
 
 export function getBlobStoreName(): string {
-  return (process.env.VERCEL_BLOB_STORE_NAME || DEFAULT_BLOB_STORE_NAME).trim() || DEFAULT_BLOB_STORE_NAME;
+  const { value } = stripWrappingQuotes(process.env.VERCEL_BLOB_STORE_NAME || '');
+  return value || DEFAULT_BLOB_STORE_NAME;
+}
+
+export function isBlobWebhookPublicKeyConfigured(): boolean {
+  const { value } = stripWrappingQuotes(process.env.BLOB_WEBHOOK_PUBLIC_KEY || '');
+  return value.length >= 16;
+}
+
+export function validateBlobCredentials(): BlobCredentialsDiagnostic {
+  const storeName = getBlobStoreName();
+  const rawToken = process.env.BLOB_READ_WRITE_TOKEN || '';
+  const { value: token, hadQuotes: tokenHadQuotes } = stripWrappingQuotes(rawToken);
+  const envStoreId = getBlobStoreId();
+  const oidcToken = (process.env.VERCEL_OIDC_TOKEN || '').trim();
+  const oidcAvailable = oidcToken.length >= 20;
+  const webhookKeyConfigured = isBlobWebhookPublicKeyConfigured();
+
+  if (token) {
+    const tokenStoreId = parseStoreIdFromToken(token);
+    if (!tokenStoreId) {
+      return {
+        configured: true,
+        authMode: 'read_write_token',
+        storeName,
+        hasRawToken: true,
+        tokenHadQuotes,
+        tokenFormatValid: false,
+        tokenStoreId: null,
+        envStoreId,
+        storeIdMatch: 'invalid_token',
+        oidcAvailable,
+        webhookKeyConfigured,
+        ok: false,
+        code: 'invalid_token_format',
+        message:
+          'Format de BLOB_READ_WRITE_TOKEN invalide : il doit commencer par « vercel_blob_rw_<storeId>_ ». Vérifiez que vous n’avez pas copié BLOB_STORE_ID ou BLOB_WEBHOOK_PUBLIC_KEY à la place.',
+      };
+    }
+
+    if (envStoreId && envStoreId !== tokenStoreId) {
+      return {
+        configured: true,
+        authMode: 'read_write_token',
+        storeName,
+        hasRawToken: true,
+        tokenHadQuotes,
+        tokenFormatValid: true,
+        tokenStoreId,
+        envStoreId,
+        storeIdMatch: 'mismatch',
+        oidcAvailable,
+        webhookKeyConfigured,
+        ok: false,
+        code: 'store_id_mismatch',
+        message: `Incohérence de stockage Vercel Blob : BLOB_READ_WRITE_TOKEN cible le store « ${tokenStoreId} » alors que BLOB_STORE_ID cible « ${envStoreId} ». Régénérez et synchronisez les variables pour « ${storeName} ».`,
+      };
+    }
+
+    return {
+      configured: true,
+      authMode: 'read_write_token',
+      storeName,
+      hasRawToken: true,
+      tokenHadQuotes,
+      tokenFormatValid: true,
+      tokenStoreId,
+      envStoreId,
+      storeIdMatch: envStoreId ? 'match' : 'store_id_unset',
+      oidcAvailable,
+      webhookKeyConfigured,
+      ok: true,
+    };
+  }
+
+  // Fallback to native Vercel OIDC authentication when deployed on Vercel with BLOB_STORE_ID
+  if (oidcAvailable && envStoreId) {
+    return {
+      configured: true,
+      authMode: 'oidc',
+      storeName,
+      hasRawToken: false,
+      tokenHadQuotes: false,
+      tokenFormatValid: false,
+      tokenStoreId: null,
+      envStoreId,
+      storeIdMatch: 'match',
+      oidcAvailable: true,
+      webhookKeyConfigured,
+      ok: true,
+    };
+  }
+
+  return {
+    configured: false,
+    authMode: 'none',
+    storeName,
+    hasRawToken: false,
+    tokenHadQuotes: false,
+    tokenFormatValid: false,
+    tokenStoreId: null,
+    envStoreId,
+    storeIdMatch: 'none',
+    oidcAvailable,
+    webhookKeyConfigured,
+    ok: false,
+    code: 'not_configured',
+    message:
+      'BLOB_READ_WRITE_TOKEN absent (et authentification OIDC Vercel + BLOB_STORE_ID indisponibles).',
+  };
+}
+
+export function isVercelBlobConfigured(): boolean {
+  const diag = validateBlobCredentials();
+  return diag.configured;
+}
+
+type BlobAuthOption =
+  | { ok: true; auth: { token: string } | { storeId: string }; diag: BlobCredentialsDiagnostic }
+  | { ok: false; error: BlobOpResult; diag: BlobCredentialsDiagnostic };
+
+function resolveBlobAuthOption(): BlobAuthOption {
+  const diag = validateBlobCredentials();
+  if (!diag.ok) {
+    return {
+      ok: false,
+      diag,
+      error: {
+        ok: false,
+        status: diag.code === 'not_configured' ? 503 : 401,
+        code: diag.code || 'unauthorized_or_bad_key',
+        message: diag.message || 'Identifiants Vercel Blob invalides ou absents.',
+      },
+    };
+  }
+  if (diag.authMode === 'read_write_token') {
+    return { ok: true, auth: { token: getBlobToken() }, diag };
+  }
+  return { ok: true, auth: { storeId: diag.envStoreId! }, diag };
 }
 
 export function sanitizeBlobPathname(rawKey: string): string | null {
@@ -76,40 +278,111 @@ export function buildBlobPathname(logicalArea: 'archives' | 'builds', relativeKe
   return `${prefix}/${safe}`;
 }
 
-function classifyBlobError(err: unknown, context: string): BlobOpResult {
-  const rawMessage = err instanceof Error ? err.message : String(err || 'Erreur Vercel Blob inconnue');
-  const redacted = rawMessage
-    .replace(/vercel_blob_rw_[a-zA-Z0-9_]+/g, '[redacted]')
+export function redactBlobText(input: string): string {
+  return String(input || '')
+    .replace(/vercel_blob_rw_[a-zA-Z0-9_-]+/g, '[vercel_blob_token_redacted]')
     .replace(/Bearer\s+[^\s]+/gi, 'Bearer [redacted]')
-    .slice(0, 260);
+    .replace(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, '[jwt_redacted]')
+    .slice(0, 320);
+}
+
+function classifyBlobError(err: unknown, context: string, diag?: BlobCredentialsDiagnostic): BlobOpResult {
+  const rawMessage = err instanceof Error ? err.message : String(err || 'Erreur Vercel Blob inconnue');
+  const redacted = redactBlobText(rawMessage);
   const name = err instanceof Error ? err.name : '';
   const lower = `${name} ${rawMessage}`.toLowerCase();
+  const storeHint = diag?.tokenStoreId ? ` (store ciblé : ${diag.tokenStoreId})` : diag?.envStoreId ? ` (store ciblé : ${diag.envStoreId})` : '';
 
-  if (lower.includes('not found') || lower.includes('blobnotfounderror')) {
-    return { ok: false, status: 404, code: 'not_found', message: `Objet introuvable dans Vercel Blob (${context}).` };
+  if (err instanceof BlobNotFoundError || lower.includes('blobnotfounderror') || lower.includes('not found')) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'not_found',
+      message: `Objet introuvable dans Vercel Blob (${context})${storeHint}.`,
+    };
+  }
+  if (err instanceof BlobStoreNotFoundError || lower.includes('store does not exist')) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'store_not_found',
+      message: `Stockage Vercel Blob introuvable${storeHint}. Vérifiez que le store « ${getBlobStoreName()} » existe toujours et reliez-le au projet.`,
+    };
+  }
+  if (err instanceof BlobStoreSuspendedError || lower.includes('store has been suspended')) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'store_suspended',
+      message: `Stockage Vercel Blob suspendu${storeHint}. Vérifiez le quota et l’état de « ${getBlobStoreName()} » dans Vercel.`,
+    };
+  }
+  if (lower.includes('oidc is enabled for this project, but not for the')) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'oidc_env_not_allowed',
+      message: `Jeton OIDC Vercel non autorisé pour cet environnement (${context})${storeHint}.`,
+    };
   }
   if (
+    err instanceof BlobAccessError ||
+    lower.includes('access denied') ||
+    lower.includes('please provide a valid token') ||
     lower.includes('accesserror') ||
     lower.includes('forbidden') ||
     lower.includes('unauthorized') ||
     lower.includes('invalid token') ||
-    lower.includes('no token')
+    lower.includes('no token') ||
+    lower.includes('no blob credentials') ||
+    /failed to fetch blob:\s*(401|403)\b/.test(lower)
   ) {
     return {
       ok: false,
       status: 401,
       code: 'unauthorized_or_bad_key',
-      message: `Jeton BLOB_READ_WRITE_TOKEN invalide ou permissions insuffisantes pour Vercel Blob (${context}).`,
+      message: `Accès refusé par Vercel Blob (${context})${storeHint} : vérifiez que BLOB_READ_WRITE_TOKEN est actif, sans guillemets, identique entre Vercel et GitHub Actions, et qu’il appartient bien au store privé « ${getBlobStoreName()} ».`,
     };
   }
-  if (lower.includes('too large') || lower.includes('filetoolarge')) {
-    return { ok: false, status: 413, code: 'file_too_large', message: `Fichier trop volumineux pour Vercel Blob (${context}).` };
+  if (/failed to fetch blob:\s*404\b/.test(lower)) {
+    return {
+      ok: false,
+      status: 404,
+      code: 'not_found',
+      message: `Objet introuvable dans Vercel Blob (${context})${storeHint}.`,
+    };
+  }
+  if (err instanceof BlobFileTooLargeError || lower.includes('too large') || lower.includes('filetoolarge')) {
+    return {
+      ok: false,
+      status: 413,
+      code: 'file_too_large',
+      message: `Fichier trop volumineux pour Vercel Blob (${context}).`,
+    };
+  }
+  if (lower.includes('cannot use private access') || lower.includes('cannot use public access')) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'rls_or_permission_denied',
+      message: `Mode d’accès incompatible sur le store « ${getBlobStoreName()} » (${context}) : vérifiez que le store est configuré en PRIVÉ (access: 'private').`,
+    };
   }
   if (lower.includes('abort') || lower.includes('timeout')) {
-    return { ok: false, status: 504, code: 'timeout', message: `Délai dépassé lors de l’échange avec Vercel Blob (${context}).` };
+    return {
+      ok: false,
+      status: 504,
+      code: 'timeout',
+      message: `Délai dépassé lors de l’échange avec Vercel Blob (${context}).`,
+    };
   }
   if (lower.includes('fetch') || lower.includes('network') || lower.includes('econn')) {
-    return { ok: false, status: 502, code: 'network_error', message: `Erreur réseau vers Vercel Blob (${context}).` };
+    return {
+      ok: false,
+      status: 502,
+      code: 'network_error',
+      message: `Erreur réseau vers Vercel Blob (${context}).`,
+    };
   }
   return {
     ok: false,
@@ -117,6 +390,11 @@ function classifyBlobError(err: unknown, context: string): BlobOpResult {
     code: 'storage_error',
     message: `Erreur Vercel Blob (${context}) : ${redacted}`,
   };
+}
+
+function logRedactedBlobError(op: string, result: BlobOpResult): void {
+  if (result.code === 'not_found') return;
+  console.error(`[vercel-blob] ${op} failed (${result.code || 'storage_error'}): ${redactBlobText(result.message || '')}`);
 }
 
 function isZipMagicBytes(buf: Buffer): boolean {
@@ -155,9 +433,10 @@ export async function uploadBlobObjectDetailed(
   body: Buffer,
   contentType: string,
 ): Promise<BlobOpResult> {
-  const token = getBlobToken();
-  if (!token) {
-    return { ok: false, status: 503, code: 'not_configured', message: 'BLOB_READ_WRITE_TOKEN non configuré.' };
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('upload', authRes.error);
+    return authRes.error;
   }
   const pathname = buildBlobPathname(logicalArea, relativeKey);
   if (!pathname) {
@@ -169,11 +448,13 @@ export async function uploadBlobObjectDetailed(
       addRandomSuffix: false,
       allowOverwrite: true,
       contentType: contentType || 'application/octet-stream',
-      token,
+      ...authRes.auth,
     });
     return { ok: true, status: 200, pathname: res.pathname, actualSize: body.length };
   } catch (err) {
-    return classifyBlobError(err, pathname);
+    const classified = classifyBlobError(err, pathname, authRes.diag);
+    logRedactedBlobError('upload', classified);
+    return classified;
   }
 }
 
@@ -183,9 +464,10 @@ export async function uploadBlobFileDetailed(
   filePath: string,
   contentType: string,
 ): Promise<BlobOpResult> {
-  const token = getBlobToken();
-  if (!token) {
-    return { ok: false, status: 503, code: 'not_configured', message: 'BLOB_READ_WRITE_TOKEN non configuré.' };
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('upload-file', authRes.error);
+    return authRes.error;
   }
   const pathname = buildBlobPathname(logicalArea, relativeKey);
   if (!pathname) {
@@ -199,11 +481,51 @@ export async function uploadBlobFileDetailed(
       addRandomSuffix: false,
       allowOverwrite: true,
       contentType: contentType || 'application/octet-stream',
-      token,
+      ...authRes.auth,
     });
     return { ok: true, status: 200, pathname: res.pathname, actualSize: stat.size };
   } catch (err) {
-    return classifyBlobError(err, pathname);
+    const classified = classifyBlobError(err, pathname, authRes.diag);
+    logRedactedBlobError('upload-file', classified);
+    return classified;
+  }
+}
+
+export async function downloadBlobObjectDetailed(
+  logicalArea: 'archives' | 'builds',
+  relativeKey: string,
+): Promise<{ ok: true; buffer: Buffer } | { ok: false; error: BlobOpResult }> {
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('download', authRes.error);
+    return { ok: false, error: authRes.error };
+  }
+  const pathname = buildBlobPathname(logicalArea, relativeKey);
+  if (!pathname) {
+    return {
+      ok: false,
+      error: { ok: false, status: 400, code: 'invalid_key', message: 'Chemin Vercel Blob invalide.' },
+    };
+  }
+  try {
+    const result = await get(pathname, { access: 'private', useCache: false, ...authRes.auth });
+    if (!result || result.statusCode !== 200 || !result.stream) {
+      return {
+        ok: false,
+        error: {
+          ok: false,
+          status: 404,
+          code: 'not_found',
+          message: `Objet introuvable dans Vercel Blob (${pathname}).`,
+        },
+      };
+    }
+    const buffer = await readWebStreamToBuffer(result.stream);
+    return { ok: true, buffer };
+  } catch (err) {
+    const classified = classifyBlobError(err, pathname, authRes.diag);
+    logRedactedBlobError('download', classified);
+    return { ok: false, error: classified };
   }
 }
 
@@ -211,17 +533,8 @@ export async function downloadBlobObject(
   logicalArea: 'archives' | 'builds',
   relativeKey: string,
 ): Promise<Buffer | null> {
-  const token = getBlobToken();
-  if (!token) return null;
-  const pathname = buildBlobPathname(logicalArea, relativeKey);
-  if (!pathname) return null;
-  try {
-    const result = await get(pathname, { access: 'private', token, useCache: false });
-    if (!result || result.statusCode !== 200 || !result.stream) return null;
-    return await readWebStreamToBuffer(result.stream);
-  } catch {
-    return null;
-  }
+  const res = await downloadBlobObjectDetailed(logicalArea, relativeKey);
+  return res.ok ? res.buffer : null;
 }
 
 export async function verifyBlobObjectIntegrity(
@@ -230,16 +543,17 @@ export async function verifyBlobObjectIntegrity(
   expectedSize: number,
   checkZipSignature = false,
 ): Promise<BlobOpResult> {
-  const token = getBlobToken();
-  if (!token) {
-    return { ok: false, status: 503, code: 'not_configured', message: 'BLOB_READ_WRITE_TOKEN non configuré.' };
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('verify', authRes.error);
+    return authRes.error;
   }
   const pathname = buildBlobPathname(logicalArea, relativeKey);
   if (!pathname) {
     return { ok: false, status: 400, code: 'invalid_key', message: 'Chemin Vercel Blob invalide.' };
   }
   try {
-    const meta = await head(pathname, { token });
+    const meta = await head(pathname, { ...authRes.auth });
     if (!meta || typeof meta.size !== 'number') {
       return { ok: false, status: 404, code: 'not_found', message: 'Archive introuvable dans Vercel Blob.' };
     }
@@ -253,7 +567,7 @@ export async function verifyBlobObjectIntegrity(
       };
     }
     if (checkZipSignature) {
-      const result = await get(pathname, { access: 'private', token, useCache: false });
+      const result = await get(pathname, { access: 'private', useCache: false, ...authRes.auth });
       if (!result || result.statusCode !== 200 || !result.stream) {
         return { ok: false, status: 404, code: 'not_found', message: 'Impossible de lire l’archive dans Vercel Blob.' };
       }
@@ -272,7 +586,9 @@ export async function verifyBlobObjectIntegrity(
     }
     return { ok: true, status: 200, actualSize: meta.size, pathname: meta.pathname };
   } catch (err) {
-    return classifyBlobError(err, pathname);
+    const classified = classifyBlobError(err, pathname, authRes.diag);
+    logRedactedBlobError('verify', classified);
+    return classified;
   }
 }
 
@@ -298,8 +614,11 @@ export async function listBlobObjects(
   rawPrefix: string,
   limit = 1000,
 ): Promise<Array<{ pathname: string; relativeKey: string; size: number }>> {
-  const token = getBlobToken();
-  if (!token) return [];
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('list', authRes.error);
+    return [];
+  }
   const fullPrefix = buildBlobPathname(logicalArea, rawPrefix);
   if (!fullPrefix) return [];
   const areaPrefix = logicalArea === 'archives' ? `${BLOB_ARCHIVES_PREFIX}/` : `${BLOB_BUILDS_PREFIX}/`;
@@ -312,7 +631,7 @@ export async function listBlobObjects(
         prefix: `${fullPrefix.replace(/\/+$/, '')}/`,
         limit: Math.min(1000, limit - results.length),
         cursor,
-        token,
+        ...authRes.auth,
       });
       for (const blob of page.blobs) {
         const rel = blob.pathname.startsWith(areaPrefix)
@@ -323,7 +642,8 @@ export async function listBlobObjects(
       if (!page.hasMore || !page.cursor) break;
       cursor = page.cursor;
     }
-  } catch {
+  } catch (err) {
+    logRedactedBlobError('list', classifyBlobError(err, fullPrefix, authRes.diag));
     return results;
   }
   return results;
@@ -333,16 +653,20 @@ export async function deleteBlobObjects(
   logicalArea: 'archives' | 'builds',
   rawKeys: string[],
 ): Promise<boolean> {
-  const token = getBlobToken();
-  if (!token) return false;
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('delete', authRes.error);
+    return false;
+  }
   const pathnames = rawKeys
     .map((k) => buildBlobPathname(logicalArea, k))
     .filter((k): k is string => Boolean(k));
   if (pathnames.length === 0) return true;
   try {
-    await del(pathnames, { token });
+    await del(pathnames, { ...authRes.auth });
     return true;
-  } catch {
+  } catch (err) {
+    logRedactedBlobError('delete', classifyBlobError(err, pathnames[0] || 'delete', authRes.diag));
     return false;
   }
 }
@@ -351,14 +675,16 @@ export async function deleteBlobPrefix(
   logicalArea: 'archives' | 'builds',
   rawPrefix: string,
 ): Promise<void> {
-  const token = getBlobToken();
-  if (!token) return;
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) return;
   const objects = await listBlobObjects(logicalArea, rawPrefix, 2000);
   if (objects.length === 0) return;
   const chunkSize = 100;
   for (let i = 0; i < objects.length; i += chunkSize) {
     const slice = objects.slice(i, i + chunkSize).map((o) => o.pathname);
-    await del(slice, { token }).catch(() => {});
+    await del(slice, { ...authRes.auth }).catch((err) => {
+      logRedactedBlobError('delete-prefix', classifyBlobError(err, rawPrefix, authRes.diag));
+    });
   }
 }
 
@@ -368,10 +694,27 @@ export async function uploadDirectoryToBlob(
   localDir: string,
   mimeFn: (filePath: string) => string,
   maxFiles = 1000,
-): Promise<{ uploaded: number; failed: number; truncated: boolean }> {
+): Promise<{
+  uploaded: number;
+  failed: number;
+  truncated: boolean;
+  firstErrorCode?: BlobOpResult['code'];
+  firstErrorMessage?: string;
+}> {
   const safePrefix = sanitizeBlobPathname(rawPrefix);
   if (!safePrefix || !fs.existsSync(localDir)) {
     return { uploaded: 0, failed: 0, truncated: false };
+  }
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
+    logRedactedBlobError('upload-dir', authRes.error);
+    return {
+      uploaded: 0,
+      failed: 1,
+      truncated: false,
+      firstErrorCode: authRes.error.code,
+      firstErrorMessage: authRes.error.message,
+    };
   }
   const files: Array<{ abs: string; rel: string }> = [];
   const baseResolved = path.resolve(localDir);
@@ -399,6 +742,8 @@ export async function uploadDirectoryToBlob(
   const capped = truncated ? files.slice(0, maxFiles) : files;
   let uploaded = 0;
   let failed = 0;
+  let firstErrorCode: BlobOpResult['code'] | undefined;
+  let firstErrorMessage: string | undefined;
   const concurrency = 6;
 
   for (let i = 0; i < capped.length; i += concurrency) {
@@ -413,17 +758,39 @@ export async function uploadDirectoryToBlob(
             buf,
             mimeFn(abs),
           );
-        } catch {
-          return { ok: false, status: 500, code: 'storage_error' as const };
+        } catch (err) {
+          return {
+            ok: false,
+            status: 500,
+            code: 'storage_error' as const,
+            message: err instanceof Error ? err.message : 'Erreur lecture fichier local.',
+          };
         }
       }),
     );
     for (const r of results) {
-      if (r.ok) uploaded += 1;
-      else failed += 1;
+      if (r.ok) {
+        uploaded += 1;
+      } else {
+        failed += 1;
+        if (!firstErrorCode) {
+          firstErrorCode = r.code;
+          firstErrorMessage = r.message;
+        }
+      }
+    }
+    // Fail fast on credentials / store errors so we don't spam hundreds of failing requests
+    if (
+      firstErrorCode === 'unauthorized_or_bad_key' ||
+      firstErrorCode === 'invalid_token_format' ||
+      firstErrorCode === 'store_id_mismatch' ||
+      firstErrorCode === 'store_not_found' ||
+      firstErrorCode === 'store_suspended'
+    ) {
+      break;
     }
   }
-  return { uploaded, failed, truncated };
+  return { uploaded, failed, truncated, firstErrorCode, firstErrorMessage };
 }
 
 export async function downloadDirectoryFromBlob(
@@ -461,28 +828,46 @@ export async function downloadDirectoryFromBlob(
 }
 
 export async function checkVercelBlobHealth(): Promise<BlobHealthReport> {
-  const storeName = getBlobStoreName();
-  const token = getBlobToken();
-  if (!token) {
+  const authRes = resolveBlobAuthOption();
+  if (!authRes.ok) {
     return {
-      configured: false,
+      configured: authRes.diag.configured,
       ok: false,
-      code: 'not_configured',
-      message: 'BLOB_READ_WRITE_TOKEN absent.',
-      storeName,
+      code: authRes.error.code,
+      message: authRes.error.message,
+      storeName: authRes.diag.storeName,
+      authMode: authRes.diag.authMode,
+      tokenStoreId: authRes.diag.tokenStoreId,
+      envStoreId: authRes.diag.envStoreId,
+      storeIdMatch: authRes.diag.storeIdMatch,
+      webhookKeyConfigured: authRes.diag.webhookKeyConfigured,
     };
   }
   try {
-    await list({ limit: 1, token });
-    return { configured: true, ok: true, storeName };
+    await list({ limit: 1, ...authRes.auth });
+    return {
+      configured: true,
+      ok: true,
+      storeName: authRes.diag.storeName,
+      authMode: authRes.diag.authMode,
+      tokenStoreId: authRes.diag.tokenStoreId,
+      envStoreId: authRes.diag.envStoreId,
+      storeIdMatch: authRes.diag.storeIdMatch,
+      webhookKeyConfigured: authRes.diag.webhookKeyConfigured,
+    };
   } catch (err) {
-    const classified = classifyBlobError(err, 'health-probe');
+    const classified = classifyBlobError(err, 'health-probe', authRes.diag);
     return {
       configured: true,
       ok: false,
       code: classified.code,
       message: classified.message,
-      storeName,
+      storeName: authRes.diag.storeName,
+      authMode: authRes.diag.authMode,
+      tokenStoreId: authRes.diag.tokenStoreId,
+      envStoreId: authRes.diag.envStoreId,
+      storeIdMatch: authRes.diag.storeIdMatch,
+      webhookKeyConfigured: authRes.diag.webhookKeyConfigured,
     };
   }
 }

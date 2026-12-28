@@ -253,8 +253,29 @@ jobs:
           BUILD_JOB_RESULT: ${{ needs.build_untrusted.result }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_STORE_ID: ${{ secrets.BLOB_STORE_ID }}
           BUILD_WORKER_TOKEN: ${{ secrets.BUILD_WORKER_TOKEN }}
         run: |
+          set -euo pipefail
+          # Vérification préalable sécurisée (n'affiche jamais le token)
+          if [ -z "${BLOB_READ_WRITE_TOKEN:-}" ]; then
+            echo "::warning::Secret GitHub BLOB_READ_WRITE_TOKEN vide ou absent."
+          else
+            if [[ ! "$BLOB_READ_WRITE_TOKEN" =~ ^vercel_blob_rw_[a-zA-Z0-9]+_[a-zA-Z0-9_-]{10,}$ ]]; then
+              echo "::warning::Format BLOB_READ_WRITE_TOKEN invalide (vérifiez absence de guillemets/espaces et préfixe vercel_blob_rw_)."
+            else
+              TOKEN_STORE_ID=$(echo "$BLOB_READ_WRITE_TOKEN" | cut -d'_' -f4)
+              echo "Diagnostic Vercel Blob : format token valide, storeId=${TOKEN_STORE_ID}."
+              if [ -n "${BLOB_STORE_ID:-}" ]; then
+                NORM_STORE_ID="${BLOB_STORE_ID#store_}"
+                if [ "$TOKEN_STORE_ID" != "$NORM_STORE_ID" ]; then
+                  echo "::warning::Incohérence : BLOB_READ_WRITE_TOKEN (${TOKEN_STORE_ID}) != BLOB_STORE_ID (${NORM_STORE_ID})."
+                else
+                  echo "Diagnostic Vercel Blob : correspondance BLOB_STORE_ID vérifiée."
+                fi
+              fi
+            fi
+          fi
           mkdir -p /tmp/king-publish-input
           bunx tsx scripts/github-publish-result.ts \
             --build-id "$BUILD_ID" \
