@@ -103,6 +103,7 @@ export type BuildStatus =
   | 'extracting'
   | 'installing'
   | 'building'
+  | 'verifying'
   | 'succeeded'
   | 'failed';
 

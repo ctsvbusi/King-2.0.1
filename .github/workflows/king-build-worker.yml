@@ -1,0 +1,281 @@
+name: KING 2.0 Build Worker
+
+# Déclenchement STRICTEMENT à la demande depuis le backend Vercel KING 2.0.
+# Ne jamais ajouter de déclencheur push ou pull_request sur ce workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Identifiant unique du build KING 2.0'
+        required: true
+        type: string
+      project_id:
+        description: 'Identifiant du projet'
+        required: true
+        type: string
+      version:
+        description: 'Numéro de version du projet'
+        required: true
+        type: string
+      file_name:
+        description: 'Nom assaini du fichier ZIP'
+        required: true
+        type: string
+      project_title:
+        description: 'Titre du projet'
+        required: false
+        default: ''
+        type: string
+      callback_base_url:
+        description: 'URL HTTPS publique de KING 2.0 pour le téléchargement et le callback'
+        required: true
+        type: string
+      allow_static:
+        description: 'Autoriser un site statique sans package.json (true/false)'
+        required: false
+        default: 'false'
+        type: string
+      archive_sha256:
+        description: 'Empreinte SHA-256 attendue de l’archive ZIP (optionnel)'
+        required: false
+        default: ''
+        type: string
+
+# Limite les exécutions simultanées pour préserver le quota gratuit GitHub Actions.
+concurrency:
+  group: king-build-${{ inputs.build_id }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # JOB 1 (de confiance) : télécharge uniquement l'archive source depuis KING 2.0
+  # Aucun code du ZIP n'est exécuté ici.
+  # ---------------------------------------------------------------------------
+  fetch_archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Récupération sécurisée de l’archive ZIP
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          CALLBACK_BASE_URL: ${{ inputs.callback_base_url }}
+          ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+          BUILD_WORKER_TOKEN: ${{ secrets.BUILD_WORKER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUILD_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
+            echo "::error::Identifiant de build invalide."
+            exit 1
+          fi
+          if [[ ! "$CALLBACK_BASE_URL" =~ ^https:// ]]; then
+            echo "::error::CALLBACK_BASE_URL doit être en HTTPS."
+            exit 1
+          fi
+          if [[ ${#BUILD_WORKER_TOKEN} -lt 16 ]]; then
+            echo "::error::Secret BUILD_WORKER_TOKEN manquant ou trop court."
+            exit 1
+          fi
+
+          BASE="${CALLBACK_BASE_URL%/}"
+          ARCHIVE_URL="${BASE}/api/internal/builds/${BUILD_ID}/archive"
+          CALLBACK_URL="${BASE}/api/internal/builds/${BUILD_ID}/callback"
+
+          # Informe KING 2.0 que le runner a pris le relais
+          curl -fsS -X POST "$CALLBACK_URL" \
+            -H "Authorization: Bearer ${BUILD_WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"buildStatus\":\"extracting\",\"githubRunId\":\"${GITHUB_RUN_ID}\"}" >/dev/null || true
+
+          mkdir -p .king-work/input
+          curl -fsSL --max-time 180 \
+            -H "Authorization: Bearer ${BUILD_WORKER_TOKEN}" \
+            -o .king-work/input/archive.zip \
+            "$ARCHIVE_URL"
+
+          FILE_SIZE=$(wc -c < .king-work/input/archive.zip | tr -d ' ')
+          MAX_BYTES=$((65 * 1024 * 1024))
+          if [[ "$FILE_SIZE" -le 0 || "$FILE_SIZE" -gt "$MAX_BYTES" ]]; then
+            echo "::error::Taille d'archive invalide (${FILE_SIZE} octets)."
+            exit 1
+          fi
+
+          if [[ "$ARCHIVE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            ACTUAL_SHA=$(sha256sum .king-work/input/archive.zip | awk '{print tolower($1)}')
+            EXPECTED_SHA=$(echo "$ARCHIVE_SHA256" | tr '[:upper:]' '[:lower:]')
+            if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+              echo "::error::Empreinte SHA-256 non conforme."
+              exit 1
+            fi
+          fi
+
+      - name: Transmettre l’archive au job de compilation isolé
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-archive-${{ inputs.build_id }}
+          path: .king-work/input/archive.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # JOB 2 (NON FIABLE) : exécute npm/bun/build du ZIP importé
+  # ZÉRO secret de production, ZÉRO BLOB_READ_WRITE_TOKEN, ZÉRO BUILD_WORKER_TOKEN
+  # ---------------------------------------------------------------------------
+  build_untrusted:
+    needs: fetch_archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout du moteur de compilation KING 2.0
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Installer uniquement les outils nécessaires au worker
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile --ignore-scripts
+          elif [ -f package-lock.json ]; then
+            npm ci --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+
+      - name: Télécharger l’archive ZIP éphémère
+        uses: actions/download-artifact@v4
+        with:
+          name: king-archive-${{ inputs.build_id }}
+          path: /tmp/king-input
+
+      - name: Compiler le projet dans l’environnement isolé
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          BUILD_VERSION: ${{ inputs.version }}
+          FILE_NAME: ${{ inputs.file_name }}
+          PROJECT_TITLE: ${{ inputs.project_title }}
+          ALLOW_STATIC: ${{ inputs.allow_static }}
+          ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+          NODE_OPTIONS: --max-old-space-size=2048
+        run: |
+          mkdir -p /tmp/king-output
+          bunx tsx scripts/github-build-worker.ts \
+            --build-id "$BUILD_ID" \
+            --project-id "$PROJECT_ID" \
+            --version "$BUILD_VERSION" \
+            --file-name "$FILE_NAME" \
+            --project-title "$PROJECT_TITLE" \
+            --allow-static "$ALLOW_STATIC" \
+            --expected-sha256 "$ARCHIVE_SHA256" \
+            --archive /tmp/king-input/archive.zip \
+            --output-dir /tmp/king-output
+
+      - name: Téléverser le résultat de compilation éphémère
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-output-${{ inputs.build_id }}
+          path: /tmp/king-output
+          retention-days: 1
+          if-no-files-found: warn
+
+      - name: Nettoyer les fichiers temporaires du runner
+        if: always()
+        run: rm -rf /tmp/king-input /tmp/king-output
+
+  # ---------------------------------------------------------------------------
+  # JOB 3 (de confiance) : valide les artefacts, envoie vers Vercel Blob privé
+  # et transmet le résultat final au backend KING 2.0.
+  # Aucun code du ZIP n'est exécuté ici.
+  # ---------------------------------------------------------------------------
+  publish_trusted:
+    needs: [fetch_archive, build_untrusted]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout du script de publication de confiance
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Installer les dépendances du script de publication
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile --ignore-scripts
+          elif [ -f package-lock.json ]; then
+            npm ci --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+
+      - name: Télécharger le résultat de compilation éphémère
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: king-output-${{ inputs.build_id }}
+          path: /tmp/king-publish-input
+
+      - name: Valider, envoyer vers Vercel Blob privé et notifier KING 2.0
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          BUILD_VERSION: ${{ inputs.version }}
+          CALLBACK_BASE_URL: ${{ inputs.callback_base_url }}
+          BUILD_JOB_RESULT: ${{ needs.build_untrusted.result }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BUILD_WORKER_TOKEN: ${{ secrets.BUILD_WORKER_TOKEN }}
+        run: |
+          mkdir -p /tmp/king-publish-input
+          bunx tsx scripts/github-publish-result.ts \
+            --build-id "$BUILD_ID" \
+            --project-id "$PROJECT_ID" \
+            --version "$BUILD_VERSION" \
+            --input-dir /tmp/king-publish-input \
+            --callback-base-url "$CALLBACK_BASE_URL" \
+            --build-job-result "$BUILD_JOB_RESULT"
+
+      - name: Supprimer les artefacts temporaires GitHub Actions
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.build_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          for ART_NAME in "king-archive-${BUILD_ID}" "king-output-${BUILD_ID}"; do
+            IDS=$(gh api "repos/${REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq ".artifacts[] | select(.name==\"${ART_NAME}\") | .id" 2>/dev/null)
+            for ID in $IDS; do
+              gh api -X DELETE "repos/${REPO}/actions/artifacts/${ID}" >/dev/null 2>&1 || true
+            done
+          done
+          rm -rf /tmp/king-publish-input

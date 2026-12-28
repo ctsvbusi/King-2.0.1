@@ -16,6 +16,7 @@ export type BuildStatus =
   | 'extracting'
   | 'installing'
   | 'building'
+  | 'verifying'
   | 'succeeded'
   | 'failed';
 
@@ -120,6 +121,9 @@ export interface BuildRecord {
   archiveSha256?: string;
   archiveStorageKey?: string;
   storageVerified?: boolean;
+  storageBackend?: 'vercel-blob' | 'supabase-storage';
+  blobPrefix?: string;
+  githubRunId?: string;
   mode: 'compiled' | 'static';
   framework: FrameworkKind;
   packageManager: PackageManagerKind;
@@ -200,6 +204,8 @@ export interface ServerDiagnostics {
     queuedJobs: number;
     runningJobs: number;
     externalWorkerConfigured: boolean;
+    githubActionsConfigured?: boolean;
+    githubWorkflowFile?: string;
   };
   tools: {
     node: ToolAvailability;
@@ -221,6 +227,8 @@ export interface ServerDiagnostics {
     warning: string | null;
     archivesBucket?: string;
     buildsBucket?: string;
+    blobStorageConfigured?: boolean;
+    blobStoreName?: string;
     storageChecks?: {
       archivesBucketOk: boolean;
       archivesBucketCode?: string;

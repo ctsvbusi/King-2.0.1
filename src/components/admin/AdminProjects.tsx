@@ -781,7 +781,8 @@ function ProjectEditorModal({
       (activeBuildStatus !== 'queued' &&
         activeBuildStatus !== 'extracting' &&
         activeBuildStatus !== 'installing' &&
-        activeBuildStatus !== 'building')
+        activeBuildStatus !== 'building' &&
+        activeBuildStatus !== 'verifying')
     ) {
       return;
     }

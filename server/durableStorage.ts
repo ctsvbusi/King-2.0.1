@@ -503,6 +503,39 @@ export function getWorkerBearerToken(): string {
   return (process.env.BUILD_WORKER_TOKEN || process.env.EXTERNAL_BUILD_WORKER_SECRET || '').trim();
 }
 
+export interface GitHubActionsConfig {
+  token: string;
+  owner: string;
+  repo: string;
+  workflowFile: string;
+  ref: string;
+}
+
+const SAFE_GH_SEGMENT_RE = /^[a-zA-Z0-9._-]{1,100}$/;
+const SAFE_GH_WORKFLOW_RE = /^[a-zA-Z0-9._-]{1,100}\.(yml|yaml)$/i;
+
+export function getGitHubActionsConfig(): GitHubActionsConfig {
+  const token = (process.env.GITHUB_DISPATCH_TOKEN || '').trim();
+  const owner = (process.env.GITHUB_REPO_OWNER || '').trim();
+  const repo = (process.env.GITHUB_REPO_NAME || '').trim();
+  const rawWorkflow = (process.env.GITHUB_WORKFLOW_FILE || 'king-build-worker.yml').trim();
+  const workflowFile = SAFE_GH_WORKFLOW_RE.test(rawWorkflow) ? rawWorkflow : 'king-build-worker.yml';
+  const rawRef = (process.env.GITHUB_WORKFLOW_REF || 'main').trim();
+  const ref = SAFE_GH_SEGMENT_RE.test(rawRef) ? rawRef : 'main';
+  return { token, owner, repo, workflowFile, ref };
+}
+
+export function isGitHubActionsWorkerConfigured(): boolean {
+  const cfg = getGitHubActionsConfig();
+  return (
+    cfg.token.length >= 20 &&
+    SAFE_GH_SEGMENT_RE.test(cfg.owner) &&
+    SAFE_GH_SEGMENT_RE.test(cfg.repo) &&
+    SAFE_GH_WORKFLOW_RE.test(cfg.workflowFile) &&
+    getWorkerBearerToken().length >= 16
+  );
+}
+
 export function isExternalWorkerConfigured(): boolean {
   const raw = (process.env.EXTERNAL_BUILD_WORKER_URL || '').trim();
   return validateExternalWorkerUrl(raw).ok && getWorkerBearerToken().length >= 16;

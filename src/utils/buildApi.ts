@@ -316,6 +316,7 @@ export const BUILD_STATUS_LABELS: Record<BuildStatus, string> = {
   extracting: 'Extraction isolée',
   installing: 'Installation des dépendances',
   building: 'Compilation en cours',
+  verifying: 'Vérification et stockage',
   succeeded: 'Compilation réussie',
   failed: 'Compilation échouée',
 };

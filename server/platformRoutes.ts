@@ -94,9 +94,11 @@ import {
   fetchUploadSessionDb,
   getArchivesBucket,
   getBuildsBucket,
+  getGitHubActionsConfig,
   getWorkerBearerToken,
   isDurableStorageConfigured,
   isExternalWorkerConfigured,
+  isGitHubActionsWorkerConfigured,
   listBuildsDb,
   listQueueJobsDb,
   listSharedProjectsDb,
@@ -117,6 +119,19 @@ import {
   type DurableUploadSession,
   type StorageOpResult,
 } from './durableStorage.ts';
+import {
+  checkVercelBlobHealth,
+  deleteBlobObjects,
+  deleteBlobPrefix,
+  downloadBlobObject,
+  downloadDirectoryFromBlob,
+  ensureBlobObjectLocal,
+  getBlobStoreName,
+  isVercelBlobConfigured,
+  uploadBlobFileDetailed,
+  uploadBlobObjectDetailed,
+  verifyBlobObjectIntegrity,
+} from './blobStorage.ts';
 
 const MAX_SOURCE_TEXT_BYTES = 1024 * 1024; // 1 MB text read ceiling for source viewer
 const SAFE_PREVIEW_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif', '.bmp', '.ico']);
@@ -1399,22 +1414,97 @@ export function registerPlatformApp(
     return getNextVersionForProject(projectId);
   }
 
+  function isAnyRemoteStorageConfigured(): boolean {
+    return isVercelBlobConfigured() || isDurableStorageConfigured();
+  }
+
+  function preferredBlobOrder(build?: Pick<BuildRecord, 'storageBackend'> | null): boolean {
+    if (!isVercelBlobConfigured()) return false;
+    if (build?.storageBackend === 'supabase-storage') return false;
+    return true;
+  }
+
+  async function ensureDualObjectLocal(
+    area: 'archives' | 'builds',
+    relativeKey: string,
+    localDest: string,
+    build?: Pick<BuildRecord, 'storageBackend'> | null,
+  ): Promise<boolean> {
+    if (fs.existsSync(localDest)) return true;
+    const tryBlobFirst = preferredBlobOrder(build);
+    if (tryBlobFirst) {
+      if (await ensureBlobObjectLocal(area, relativeKey, localDest)) return true;
+    }
+    if (isDurableStorageConfigured()) {
+      const bucket = area === 'archives' ? getArchivesBucket() : getBuildsBucket();
+      if (await ensureRemoteObjectLocal(bucket, relativeKey, localDest)) return true;
+    }
+    if (!tryBlobFirst && isVercelBlobConfigured()) {
+      if (await ensureBlobObjectLocal(area, relativeKey, localDest)) return true;
+    }
+    return false;
+  }
+
+  async function downloadDualObject(
+    area: 'archives' | 'builds',
+    relativeKey: string,
+    build?: Pick<BuildRecord, 'storageBackend'> | null,
+  ): Promise<Buffer | null> {
+    const tryBlobFirst = preferredBlobOrder(build);
+    if (tryBlobFirst) {
+      const blobBuf = await downloadBlobObject(area, relativeKey);
+      if (blobBuf) return blobBuf;
+    }
+    if (isDurableStorageConfigured()) {
+      const bucket = area === 'archives' ? getArchivesBucket() : getBuildsBucket();
+      const sbBuf = await downloadStorageObject(bucket, relativeKey);
+      if (sbBuf) return sbBuf;
+    }
+    if (!tryBlobFirst && isVercelBlobConfigured()) {
+      const blobBuf = await downloadBlobObject(area, relativeKey);
+      if (blobBuf) return blobBuf;
+    }
+    return null;
+  }
+
+  async function downloadDualDirectory(
+    area: 'archives' | 'builds',
+    prefix: string,
+    localDir: string,
+    build?: Pick<BuildRecord, 'storageBackend'> | null,
+  ): Promise<void> {
+    const tryBlobFirst = preferredBlobOrder(build);
+    if (tryBlobFirst) {
+      const count = await downloadDirectoryFromBlob(area, prefix, localDir);
+      if (count > 0) return;
+    }
+    if (isDurableStorageConfigured()) {
+      const bucket = area === 'archives' ? getArchivesBucket() : getBuildsBucket();
+      await downloadDirectoryFromStorage(bucket, prefix, localDir);
+      return;
+    }
+    if (!tryBlobFirst && isVercelBlobConfigured()) {
+      await downloadDirectoryFromBlob(area, prefix, localDir);
+    }
+  }
+
   async function ensureBuildOutputLocal(
     build: BuildRecord,
   ): Promise<{ ok: boolean; outDir: string | null }> {
     const localReady = isBuildOutputReady(build);
     if (localReady.ok) return localReady;
-    if (build.buildStatus !== 'succeeded' || !isDurableStorageConfigured()) {
+    if (build.buildStatus !== 'succeeded' || !isAnyRemoteStorageConfigured()) {
       return { ok: false, outDir: null };
     }
     const outDir = getBuildOutputDir(build.projectId, build.version);
     if (!outDir) return { ok: false, outDir: null };
     const entryFile = build.entryFile || 'index.html';
     const entryPath = path.join(outDir, entryFile);
-    const entryOk = await ensureRemoteObjectLocal(
-      getBuildsBucket(),
+    const entryOk = await ensureDualObjectLocal(
+      'builds',
       `${buildOutputStoragePrefix(build.projectId, build.version)}/${entryFile}`,
       entryPath,
+      build,
     );
     if (!entryOk) return { ok: false, outDir: null };
     return { ok: true, outDir };
@@ -1658,11 +1748,18 @@ export function registerPlatformApp(
   }
 
   async function cleanupUploadSession(uploadId: string): Promise<void> {
+    const tasks: Promise<unknown>[] = [];
+    if (isVercelBlobConfigured()) {
+      tasks.push(deleteBlobPrefix('archives', chunkSessionPrefix(uploadId)));
+    }
     if (isDurableStorageConfigured()) {
-      await Promise.all([
+      tasks.push(
         deleteUploadSessionDb(uploadId),
         deleteStoragePrefix(getArchivesBucket(), chunkSessionPrefix(uploadId)),
-      ]);
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
     const dir = getUploadSessionDir(uploadId);
     if (!dir) return;
@@ -1991,11 +2088,179 @@ export function registerPlatformApp(
     }
   }
 
+  async function dispatchGitHubActionsWorker(
+    job: BuildQueueJob,
+    build: BuildRecord,
+    callbackInfo: { url: string | null; warning: string | null },
+  ): Promise<{ dispatched: boolean; error?: string }> {
+    const cfg = getGitHubActionsConfig();
+    if (!isGitHubActionsWorkerConfigured()) {
+      return {
+        dispatched: false,
+        error: 'Worker GitHub Actions non configuré (GITHUB_DISPATCH_TOKEN, GITHUB_REPO_OWNER, GITHUB_REPO_NAME et BUILD_WORKER_TOKEN requis).',
+      };
+    }
+
+    let callbackOrigin = '';
+    if (callbackInfo.url) {
+      try {
+        const parsed = new URL(callbackInfo.url);
+        if (parsed.protocol === 'https:') {
+          callbackOrigin = parsed.origin;
+        }
+      } catch {
+        callbackOrigin = '';
+      }
+    }
+    if (!callbackOrigin) {
+      const msg = 'URL publique HTTPS manquante pour GitHub Actions : configurez APP_URL sur Vercel (ex. https://votre-domaine.vercel.app).';
+      await persistQueueJobUpdate(job.buildId, { status: 'failed', lastError: msg });
+      await persistBuildUpdate(job.buildId, {
+        buildStatus: 'failed',
+        errorCode: 'server_error',
+        errorOrigin: 'worker',
+        errorMessage: msg,
+        canRetry: true,
+        finishedAt: new Date().toISOString(),
+        logs: [
+          ...build.logs,
+          { ts: new Date().toISOString(), stage: 'worker', level: 'error', message: msg },
+        ],
+      });
+      return { dispatched: false, error: msg };
+    }
+
+    // Prevent duplicate dispatch for the same active build job
+    if (job.status === 'running' && build.githubRunId) {
+      return { dispatched: true };
+    }
+
+    const now = new Date().toISOString();
+    const nextAttempt = (job.attempts || 0) + 1;
+    const dispatchLogs: BuildLogEntry[] = [
+      ...build.logs,
+      {
+        ts: now,
+        stage: 'worker',
+        level: 'info',
+        message: `Déclenchement du worker GitHub Actions (${cfg.workflowFile} sur ${cfg.ref}).`,
+      },
+    ];
+    if (callbackInfo.warning) {
+      dispatchLogs.push({
+        ts: now,
+        stage: 'worker',
+        level: 'warn',
+        message: callbackInfo.warning,
+      });
+    }
+
+    // Persist running state BEFORE triggering workflow_dispatch to prevent orphaned runs
+    await persistQueueJobUpdate(job.buildId, {
+      status: 'running',
+      attempts: nextAttempt,
+      lastError: undefined,
+    });
+    await persistBuildUpdate(job.buildId, {
+      buildStatus: 'queued',
+      attempts: nextAttempt,
+      maxAttempts: job.maxAttempts,
+      errorCode: undefined,
+      errorOrigin: undefined,
+      errorMessage: undefined,
+      githubRunId: undefined,
+      logs: dispatchLogs,
+    });
+
+    const apiUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/actions/workflows/${encodeURIComponent(cfg.workflowFile)}/dispatches`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const resp = await fetch(apiUrl, {
+        method: 'POST',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${cfg.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'KING-2.0-Build-Dispatcher',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ref: cfg.ref,
+          inputs: {
+            build_id: build.id,
+            project_id: build.projectId,
+            version: String(build.version),
+            file_name: build.fileName.slice(0, 120),
+            project_title: build.projectTitle.slice(0, 100),
+            callback_base_url: callbackOrigin,
+            allow_static: job.allowStaticWithoutPackageJson ? 'true' : 'false',
+            archive_sha256: build.archiveSha256 || '',
+          },
+        }),
+        signal: controller.signal,
+      });
+
+      if (resp.status !== 204 && !resp.ok) {
+        const msg =
+          resp.status === 401
+            ? 'Jeton GITHUB_DISPATCH_TOKEN invalide ou expiré (HTTP 401).'
+            : resp.status === 403 || resp.status === 429
+              ? `Déclenchement GitHub Actions refusé (HTTP ${resp.status}) : vérifiez les permissions Actions (Read & write) ou le quota gratuit GitHub Actions.`
+              : resp.status === 404
+                ? `Workflow « ${cfg.workflowFile} » introuvable sur ${cfg.owner}/${cfg.repo} (branche ${cfg.ref}).`
+                : `GitHub Actions a refusé le déclenchement (HTTP ${resp.status}).`;
+        await persistQueueJobUpdate(job.buildId, { status: 'failed', lastError: msg });
+        await persistBuildUpdate(job.buildId, {
+          buildStatus: 'failed',
+          errorCode: 'server_error',
+          errorOrigin: 'worker',
+          errorMessage: msg,
+          canRetry: true,
+          finishedAt: new Date().toISOString(),
+          logs: [
+            ...dispatchLogs,
+            { ts: new Date().toISOString(), stage: 'worker', level: 'error', message: msg },
+          ],
+        });
+        return { dispatched: false, error: msg };
+      }
+
+      return { dispatched: true };
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Délai dépassé lors du déclenchement de GitHub Actions.'
+          : 'Impossible de contacter l’API GitHub Actions.';
+      await persistQueueJobUpdate(job.buildId, { status: 'failed', lastError: msg });
+      await persistBuildUpdate(job.buildId, {
+        buildStatus: 'failed',
+        errorCode: 'server_error',
+        errorOrigin: 'worker',
+        errorMessage: msg,
+        canRetry: true,
+        finishedAt: new Date().toISOString(),
+        logs: [
+          ...dispatchLogs,
+          { ts: new Date().toISOString(), stage: 'worker', level: 'error', message: msg },
+        ],
+      });
+      return { dispatched: false, error: msg };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function triggerBuildExecution(
     req: Request,
     job: BuildQueueJob,
     build: BuildRecord,
   ): Promise<BuildRecord> {
+    if (isGitHubActionsWorkerConfigured()) {
+      const callbackInfo = resolvePublicCallbackUrl(req, build.id);
+      await dispatchGitHubActionsWorker(job, build, callbackInfo);
+      return (await getBuildWithHydration(build.id)) ?? build;
+    }
     if (isExternalWorkerConfigured()) {
       const callbackInfo = resolvePublicCallbackUrl(req, build.id);
       await dispatchExternalWorker(job, build, callbackInfo);
@@ -2005,10 +2270,12 @@ export function registerPlatformApp(
       dispatchQueue();
       return (await getBuildWithHydration(build.id)) ?? build;
     }
-    const durableArchiveMsg = isDurableStorageConfigured()
-      ? 'L’archive est sauvegardée de façon durable dans Supabase Storage.'
-      : 'Configurez Supabase Storage pour conserver l’archive durablement.';
-    const msg = `La compilation automatique ne peut pas s’exécuter directement dans une fonction Vercel serverless. ${durableArchiveMsg} Configurez EXTERNAL_BUILD_WORKER_URL et BUILD_WORKER_TOKEN dans Vercel pour déclencher le worker de compilation externe.`;
+    const durableArchiveMsg = isVercelBlobConfigured()
+      ? `L’archive est sauvegardée de façon durable dans Vercel Blob privé (${getBlobStoreName()}).`
+      : isDurableStorageConfigured()
+        ? 'L’archive est sauvegardée de façon durable dans Supabase Storage.'
+        : 'Configurez Vercel Blob (BLOB_READ_WRITE_TOKEN) ou Supabase Storage pour conserver l’archive durablement.';
+    const msg = `La compilation automatique ne peut pas s’exécuter directement dans une fonction Vercel serverless. ${durableArchiveMsg} Configurez GitHub Actions (GITHUB_DISPATCH_TOKEN, GITHUB_REPO_OWNER, GITHUB_REPO_NAME, BUILD_WORKER_TOKEN et APP_URL) ou un worker externe (EXTERNAL_BUILD_WORKER_URL et BUILD_WORKER_TOKEN) dans Vercel.`;
     await persistQueueJobUpdate(job.buildId, {
       status: 'failed',
       lastError: msg,
@@ -2018,7 +2285,7 @@ export function registerPlatformApp(
       errorCode: 'server_error',
       errorOrigin: 'worker',
       errorMessage: msg,
-      canRetry: isDurableStorageConfigured() || fs.existsSync(job.archivePath),
+      canRetry: isAnyRemoteStorageConfigured() || fs.existsSync(job.archivePath),
       finishedAt: new Date().toISOString(),
       logs: [
         ...build.logs,
@@ -2075,10 +2342,17 @@ export function registerPlatformApp(
       archiveSha256?: string;
       archiveStorageKey?: string;
       storageVerified?: boolean;
+      storageBackend?: BuildRecord['storageBackend'];
     },
   ): Promise<BuildRecord> {
     const now = new Date().toISOString();
-    const storageBackendLabel = isDurableStorageConfigured() ? 'stockage durable Supabase' : 'file locale';
+    const resolvedBackend = params.storageBackend;
+    const storageBackendLabel =
+      resolvedBackend === 'vercel-blob'
+        ? `Vercel Blob privé (${getBlobStoreName()})`
+        : isDurableStorageConfigured()
+          ? 'stockage durable Supabase'
+          : 'file locale';
     const record: BuildRecord = {
       id: params.buildId,
       projectId: params.projectId,
@@ -2089,6 +2363,7 @@ export function registerPlatformApp(
       archiveSha256: params.archiveSha256,
       archiveStorageKey: params.archiveStorageKey,
       storageVerified: params.storageVerified,
+      storageBackend: resolvedBackend,
       mode: params.allowStatic ? 'static' : 'compiled',
       framework: 'unknown',
       packageManager: 'npm',
@@ -2111,7 +2386,7 @@ export function registerPlatformApp(
           level: 'info',
           message: `Archive « ${params.safeFileName} » (${(params.archiveSize / 1024).toFixed(1)} Ko${
             params.storageVerified ? ', intégrité vérifiée' : ''
-          }) enregistrée dans la ${storageBackendLabel} (v${params.version}).`,
+          }) enregistrée dans ${storageBackendLabel} (v${params.version}).`,
         },
       ],
       createdAt: now,
@@ -2188,21 +2463,26 @@ export function registerPlatformApp(
 
   app.get('/api/diagnostics', adminApiLimiter, requireAdmin, async (req: Request, res: Response) => {
     try {
-      const [tools, storageCheck, initialJobs, builds, projects, durableHealth] = await Promise.all([
+      const [tools, storageCheck, initialJobs, builds, projects, durableHealth, blobHealth] = await Promise.all([
         probeBuildToolchain(),
         Promise.resolve(checkStorageWritable()),
         listQueueJobsWithHydration(),
         listBuildsWithHydration(),
         listSharedProjectsWithHydration(),
         isDurableStorageConfigured() ? checkDurableHealth() : Promise.resolve(undefined),
+        isVercelBlobConfigured() ? checkVercelBlobHealth() : Promise.resolve(undefined),
       ]);
       await checkAndRecoverStaleJobs(initialJobs);
       const jobs = await listQueueJobsWithHydration();
 
       const durable = isDurableStorageConfigured();
-      const cloudStorageConfigured = durable || Boolean(process.env.GCS_BUCKET || process.env.S3_BUCKET);
+      const blobConfigured = isVercelBlobConfigured();
+      const cloudStorageConfigured = blobConfigured || durable || Boolean(process.env.GCS_BUCKET || process.env.S3_BUCKET);
       const supabaseAuthConfigured = isSupabaseAuthVerifierConfigured();
       const externalWorkerConfigured = isExternalWorkerConfigured();
+      const githubActionsConfigured = isGitHubActionsWorkerConfigured();
+      const ghConfig = getGitHubActionsConfig();
+      const anyRemoteWorker = githubActionsConfigured || externalWorkerConfigured;
       const callbackCheck = resolvePublicCallbackUrl(req, 'healthcheck');
       const latest = builds[0] ?? null;
       const latestStage = latest?.logs?.[latest.logs.length - 1]?.stage ?? null;
@@ -2217,14 +2497,17 @@ export function registerPlatformApp(
       const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION);
 
       const warningParts: string[] = [];
-      if (!storageCheck.writable && !durable) {
+      if (!storageCheck.writable && !durable && !blobConfigured) {
         warningParts.push(`Disque non accessible en écriture : ${storageCheck.error || 'erreur inconnue'}`);
-      } else if (!durable) {
+      } else if (!durable && !blobConfigured) {
         warningParts.push(
-          'Stockage local éphémère (disque conteneur). Configurez Supabase Storage (URL + Service Role Key) pour une persistance durable.',
+          'Stockage local éphémère (disque conteneur). Configurez Vercel Blob (BLOB_READ_WRITE_TOKEN) ou Supabase Storage pour une persistance durable.',
         );
       }
-      if (durable && durableHealth) {
+      if (blobConfigured && blobHealth && !blobHealth.ok) {
+        warningParts.push(blobHealth.message || 'Vercel Blob inaccessible : vérifiez BLOB_READ_WRITE_TOKEN.');
+      }
+      if (durable && durableHealth && !blobConfigured) {
         if (!durableHealth.archivesBucketOk) {
           warningParts.push(
             durableHealth.archivesBucketMessage ||
@@ -2250,6 +2533,8 @@ export function registerPlatformApp(
             'Variables explicites recommandées sur Vercel : SUPABASE_ARCHIVES_BUCKET=klipora-project-archives et SUPABASE_BUILDS_BUCKET=klipora-builds.',
           );
         }
+      }
+      if (durable && durableHealth) {
         const missingTables = Object.entries(durableHealth.tables)
           .filter(([, st]) => !st.ok)
           .map(([name, st]) => `${name} (${st.code || 'erreur'})`);
@@ -2257,12 +2542,12 @@ export function registerPlatformApp(
           warningParts.push(`Tables Supabase inaccessibles : ${missingTables.join(', ')}. Exécutez la migration 007.`);
         }
       }
-      if (isVercelServerless && !externalWorkerConfigured) {
+      if (isVercelServerless && !anyRemoteWorker) {
         warningParts.push(
-          'Environnement Vercel serverless détecté sans worker externe : configurez EXTERNAL_BUILD_WORKER_URL et BUILD_WORKER_TOKEN pour la compilation complète.',
+          'Environnement Vercel serverless détecté sans worker externe : configurez GitHub Actions (GITHUB_DISPATCH_TOKEN, GITHUB_REPO_OWNER, GITHUB_REPO_NAME, BUILD_WORKER_TOKEN, APP_URL) ou EXTERNAL_BUILD_WORKER_URL.',
         );
       }
-      if (externalWorkerConfigured && callbackCheck.warning) {
+      if (anyRemoteWorker && callbackCheck.warning) {
         warningParts.push(callbackCheck.warning);
       }
 
@@ -2283,7 +2568,7 @@ export function registerPlatformApp(
         },
         engine: {
           architecture: 'isolated-worker-process',
-          status: externalWorkerConfigured
+          status: anyRemoteWorker
             ? 'external'
             : activeWorkers.size > 0
               ? 'busy'
@@ -2293,12 +2578,14 @@ export function registerPlatformApp(
           queuedJobs: jobs.filter((j) => j.status === 'queued').length,
           runningJobs: jobs.filter((j) => j.status === 'running').length,
           externalWorkerConfigured,
+          githubActionsConfigured,
+          githubWorkflowFile: ghConfig.workflowFile,
         },
         tools,
         storage: {
-          backend: durable ? 'cloud' : 'local-disk',
+          backend: durable || blobConfigured ? 'cloud' : 'local-disk',
           writable: storageCheck.writable,
-          durable,
+          durable: durable || blobConfigured,
           cloudStorageConfigured,
           supabaseAuthConfigured,
           totalBuilds: builds.length,
@@ -2307,6 +2594,8 @@ export function registerPlatformApp(
           warning: warningParts.length > 0 ? warningParts.join(' ') : null,
           archivesBucket: durable ? getArchivesBucket() : undefined,
           buildsBucket: durable ? getBuildsBucket() : undefined,
+          blobStorageConfigured: blobConfigured,
+          blobStoreName: getBlobStoreName(),
           storageChecks: durableHealth
             ? {
                 archivesBucketOk: durableHealth.archivesBucketOk,
@@ -2323,9 +2612,10 @@ export function registerPlatformApp(
                 tables: durableHealth.tables,
               }
             : undefined,
-          planSizeLimitNote:
-            'Buckets réglés à 65 MiB. Sur Supabase Free, la limite globale plateforme reste plafonnée à 50 Mo par fichier (plan Pro requis pour 50–65 Mo).',
-          callbackUrlWarning: externalWorkerConfigured ? callbackCheck.warning : null,
+          planSizeLimitNote: blobConfigured
+            ? `Stockage principal : Vercel Blob privé (${getBlobStoreName()}). Les anciens buckets Supabase restent accessibles en secours.`
+            : 'Buckets réglés à 65 MiB. Sur Supabase Free, la limite globale plateforme reste plafonnée à 50 Mo par fichier (plan Pro requis pour 50–65 Mo).',
+          callbackUrlWarning: anyRemoteWorker ? callbackCheck.warning : null,
         },
         lastServerError: getLastServerError(),
         latestBuild: latest
@@ -2364,7 +2654,49 @@ export function registerPlatformApp(
     }
   });
 
-  // ---------- External Worker Callback (strict Bearer token check, BEFORE express.json limit override) ----------
+  // ---------- External / GitHub Actions Worker Archive Download & Callback ----------
+
+  app.get('/api/internal/builds/:buildId/archive', async (req: Request, res: Response) => {
+    try {
+      if (getWorkerBearerToken().length < 16) {
+        res.status(503).json({ error: 'Worker externe non configuré (BUILD_WORKER_TOKEN absent).' });
+        return;
+      }
+      if (!verifyWorkerBearerToken(req.headers.authorization)) {
+        res.status(401).json({ error: 'Jeton worker invalide.' });
+        return;
+      }
+      const buildId = req.params.buildId;
+      if (!isValidId(buildId)) {
+        res.status(400).json({ error: 'Identifiant de build invalide.' });
+        return;
+      }
+      const build = await getBuildWithHydration(buildId);
+      if (!build) {
+        res.status(404).json({ error: 'Build introuvable.' });
+        return;
+      }
+      const storageKey = build.archiveStorageKey || queuedArchiveStorageKey(buildId);
+      const localPath = getQueuedArchivePath(buildId);
+      if (localPath && fs.existsSync(localPath)) {
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.sendFile(localPath);
+        return;
+      }
+      const buf = await downloadDualObject('archives', storageKey, build);
+      if (!buf) {
+        res.status(404).json({ error: 'Archive source introuvable dans le stockage durable.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch (err) {
+      sendRouteError(res, err, 'Impossible de fournir l’archive au worker.');
+    }
+  });
 
   app.post(
     '/api/internal/builds/:buildId/callback',
@@ -2392,7 +2724,7 @@ export function registerPlatformApp(
       const body = (req.body || {}) as Partial<BuildRecord> & {
         sourceManifest?: SourceTreeManifest;
       };
-      const allowedStatuses = new Set(['queued', 'installing', 'building', 'verifying', 'succeeded', 'failed']);
+      const allowedStatuses = new Set(['queued', 'extracting', 'installing', 'building', 'verifying', 'succeeded', 'failed']);
       if (!body.buildStatus || !allowedStatuses.has(body.buildStatus)) {
         res.status(400).json({ error: 'Statut de build invalide.' });
         return;
@@ -2428,12 +2760,28 @@ export function registerPlatformApp(
         'static',
         'unknown',
       ]);
+      const safeStorageBackend: BuildRecord['storageBackend'] =
+        body.storageBackend === 'vercel-blob' || body.storageBackend === 'supabase-storage'
+          ? body.storageBackend
+          : existing.storageBackend;
+      const safeBlobPrefix =
+        typeof body.blobPrefix === 'string' && !body.blobPrefix.includes('..') && !body.blobPrefix.includes('\0')
+          ? body.blobPrefix.slice(0, 180)
+          : existing.blobPrefix;
+      const safeGithubRunId =
+        typeof body.githubRunId === 'string' && /^[0-9]{1,32}$/.test(body.githubRunId.trim())
+          ? body.githubRunId.trim()
+          : existing.githubRunId;
+
       const patch: Partial<BuildRecord> = {
         buildStatus: body.buildStatus,
         logs: sanitizedLogs,
         errorCode: body.errorCode,
         errorOrigin: body.errorOrigin,
         errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage.slice(0, 2000) : undefined,
+        storageBackend: safeStorageBackend,
+        blobPrefix: safeBlobPrefix,
+        githubRunId: safeGithubRunId,
         framework:
           typeof body.framework === 'string' && allowedFrameworks.has(body.framework)
             ? (body.framework as BuildRecord['framework'])
@@ -2493,18 +2841,27 @@ export function registerPlatformApp(
           await persistQueueJobUpdate(buildId, { status: 'running' });
         }
 
-        if (body.sourceManifest && isDurableStorageConfigured()) {
-          const manifestUpload = await uploadStorageObjectDetailed(
-            getBuildsBucket(),
-            buildSourceManifestStorageKey(existing.projectId, existing.version),
-            Buffer.from(JSON.stringify(body.sourceManifest), 'utf8'),
-            'application/json',
-          );
-          if (!manifestUpload.ok) {
-            recordServerError(
-              `callback-manifest:${buildId}`,
-              manifestUpload.message || 'Échec upload manifest.json',
+        if (body.sourceManifest) {
+          const manifestKey = buildSourceManifestStorageKey(existing.projectId, existing.version);
+          const manifestBuf = Buffer.from(JSON.stringify(body.sourceManifest), 'utf8');
+          if (safeStorageBackend === 'vercel-blob' && isVercelBlobConfigured()) {
+            const manifestUpload = await uploadBlobObjectDetailed('builds', manifestKey, manifestBuf, 'application/json');
+            if (!manifestUpload.ok) {
+              recordServerError(`callback-manifest-blob:${buildId}`, manifestUpload.message || 'Échec upload manifest.json');
+            }
+          } else if (isDurableStorageConfigured()) {
+            const manifestUpload = await uploadStorageObjectDetailed(
+              getBuildsBucket(),
+              manifestKey,
+              manifestBuf,
+              'application/json',
             );
+            if (!manifestUpload.ok) {
+              recordServerError(
+                `callback-manifest:${buildId}`,
+                manifestUpload.message || 'Échec upload manifest.json',
+              );
+            }
           }
         }
 
@@ -2527,6 +2884,11 @@ export function registerPlatformApp(
     express.json({ limit: '16kb' }),
     async (req: Request, res: Response) => {
       try {
+        if (isVercelBlobConfigured()) {
+          // Route uploads through 2 MB chunked endpoint directly into private Vercel Blob
+          res.json({ directUploadAvailable: false, reason: 'vercel_blob_chunked_preferred' });
+          return;
+        }
         if (!isDurableStorageConfigured()) {
           res.json({ directUploadAvailable: false, reason: 'durable_storage_not_configured' });
           return;
@@ -2795,7 +3157,9 @@ export function registerPlatformApp(
         const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
         const buildId = generateBuildId();
 
-        if (isDurableStorageConfigured()) {
+        if (isVercelBlobConfigured()) {
+          // Vercel Blob privé est utilisé pour cette importation (aucun blocage sur un bucket Supabase absent)
+        } else if (isDurableStorageConfigured()) {
           const bucketProbe = await probeStorageBucket(getArchivesBucket());
           if (!bucketProbe.ok) {
             res.status(mapStorageOpToHttpStatus(bucketProbe)).json({
@@ -2985,7 +3349,25 @@ export function registerPlatformApp(
           return;
         }
 
-        if (isDurableStorageConfigured()) {
+        if (isVercelBlobConfigured()) {
+          const blobRes = await uploadBlobObjectDetailed(
+            'archives',
+            chunkStorageKey(uploadId, idx),
+            chunkBuf,
+            'application/octet-stream',
+          );
+          if (!blobRes.ok) {
+            res.status(blobRes.status || 502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: blobRes.code || 'storage_error',
+              error:
+                blobRes.message ||
+                `Échec de l’envoi durable du segment ${idx + 1} vers Vercel Blob privé.`,
+            });
+            return;
+          }
+        } else if (isDurableStorageConfigured()) {
           const uploadRes = await uploadStorageObjectDetailed(
             getArchivesBucket(),
             chunkStorageKey(uploadId, idx),
@@ -3118,9 +3500,12 @@ export function registerPlatformApp(
           outFd = fs.openSync(archivePath, 'w');
           for (let i = 0; i < session.totalChunks; i += 1) {
             let partBuf: Buffer | null = null;
-            if (isDurableStorageConfigured()) {
+            if (isVercelBlobConfigured()) {
+              partBuf = await downloadBlobObject('archives', chunkStorageKey(uploadId, i));
+            }
+            if (!partBuf && isDurableStorageConfigured()) {
               partBuf = await downloadStorageObject(getArchivesBucket(), chunkStorageKey(uploadId, i));
-            } else if (sessionDir) {
+            } else if (!partBuf && !isVercelBlobConfigured() && sessionDir) {
               const partPath = resolveConfinedPath(sessionDir, `chunk_${i}.part`);
               if (partPath && fs.existsSync(partPath)) {
                 partBuf = fs.readFileSync(partPath);
@@ -3184,7 +3569,37 @@ export function registerPlatformApp(
 
         const storageKey = queuedArchiveStorageKey(buildId);
         let storageVerified = false;
-        if (isDurableStorageConfigured()) {
+        let storageBackend: BuildRecord['storageBackend'];
+        if (isVercelBlobConfigured()) {
+          const uploadRes = await uploadBlobFileDetailed('archives', storageKey, archivePath, 'application/zip');
+          if (!uploadRes.ok) {
+            try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+            res.status(uploadRes.status || 502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: uploadRes.code || 'storage_error',
+              error:
+                uploadRes.message ||
+                'Échec de sauvegarde durable de l’archive assemblée dans Vercel Blob privé.',
+            });
+            return;
+          }
+          const integrity = await verifyBlobObjectIntegrity('archives', storageKey, totalWritten, true);
+          if (!integrity.ok) {
+            try { if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath); } catch { /* ignore */ }
+            res.status(integrity.status || 502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: integrity.code || 'integrity_mismatch',
+              error:
+                integrity.message ||
+                'L’archive a été envoyée mais son intégrité n’a pas pu être confirmée dans Vercel Blob privé.',
+            });
+            return;
+          }
+          storageVerified = true;
+          storageBackend = 'vercel-blob';
+        } else if (isDurableStorageConfigured()) {
           const bucket = getArchivesBucket();
           // Stream via TUS 6 MB chunks for large archives (zero 65 MB RAM spike)
           const uploadRes =
@@ -3225,6 +3640,7 @@ export function registerPlatformApp(
             return;
           }
           storageVerified = true;
+          storageBackend = 'supabase-storage';
         }
 
         const record = await enqueueArchiveBuildRecord(req, {
@@ -3237,8 +3653,9 @@ export function registerPlatformApp(
           archivePath,
           allowStatic: session.allowStatic,
           archiveSha256,
-          archiveStorageKey: isDurableStorageConfigured() ? storageKey : undefined,
+          archiveStorageKey: isAnyRemoteStorageConfigured() ? storageKey : undefined,
           storageVerified,
+          storageBackend,
         });
         await cleanupUploadSession(uploadId);
         res.status(202).json(record);
@@ -3348,8 +3765,36 @@ export function registerPlatformApp(
         const archiveSha256 = crypto.createHash('sha256').update(rawBuffer).digest('hex');
         const storageKey = queuedArchiveStorageKey(buildId);
         let storageVerified = false;
+        let storageBackend: BuildRecord['storageBackend'];
 
-        if (isDurableStorageConfigured()) {
+        if (isVercelBlobConfigured()) {
+          const uploadRes = await uploadBlobObjectDetailed('archives', storageKey, rawBuffer, 'application/zip');
+          if (!uploadRes.ok) {
+            res.status(uploadRes.status || 502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: uploadRes.code || 'storage_error',
+              error:
+                uploadRes.message ||
+                'Échec de sauvegarde durable de l’archive dans Vercel Blob privé.',
+            });
+            return;
+          }
+          const integrity = await verifyBlobObjectIntegrity('archives', storageKey, rawBuffer.length, true);
+          if (!integrity.ok) {
+            res.status(integrity.status || 502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: integrity.code || 'integrity_mismatch',
+              error:
+                integrity.message ||
+                'L’archive envoyée n’a pas pu être vérifiée dans Vercel Blob privé.',
+            });
+            return;
+          }
+          storageVerified = true;
+          storageBackend = 'vercel-blob';
+        } else if (isDurableStorageConfigured()) {
           const bucket = getArchivesBucket();
           const uploadRes = await uploadStorageObjectDetailed(
             bucket,
@@ -3382,13 +3827,14 @@ export function registerPlatformApp(
             return;
           }
           storageVerified = true;
+          storageBackend = 'supabase-storage';
         }
 
         try {
           ensureStorageDirs();
           fs.writeFileSync(archivePath, rawBuffer);
         } catch (err) {
-          if (!isDurableStorageConfigured()) {
+          if (!isAnyRemoteStorageConfigured()) {
             const msg = err instanceof Error ? err.message : 'Erreur d’écriture disque';
             recordServerError('upload-storage', msg);
             res.status(500).json({
@@ -3410,8 +3856,9 @@ export function registerPlatformApp(
           archivePath,
           allowStatic: meta.allowStatic,
           archiveSha256,
-          archiveStorageKey: isDurableStorageConfigured() ? storageKey : undefined,
+          archiveStorageKey: isAnyRemoteStorageConfigured() ? storageKey : undefined,
           storageVerified,
+          storageBackend,
         });
         res.status(202).json(record);
       } catch (err) {
@@ -3450,17 +3897,23 @@ export function registerPlatformApp(
         const localExists = Boolean(archivePath && fs.existsSync(archivePath));
         let archiveAvailable = localExists;
 
-        if (!localExists && isDurableStorageConfigured()) {
-          if (isExternalWorkerConfigured() || isVercelServerless) {
-            // Verify archive remotely without downloading up to 65 MB into Vercel RAM/tmp!
-            const remoteCheck = await verifyStorageObjectIntegrity(getArchivesBucket(), storageKey, build.archiveSize, true);
-            archiveAvailable = remoteCheck.ok;
+        if (!localExists && isAnyRemoteStorageConfigured()) {
+          if (isGitHubActionsWorkerConfigured() || isExternalWorkerConfigured() || isVercelServerless) {
+            // Verify archive remotely without downloading up to 65 MB into Vercel RAM/tmp
+            if (preferredBlobOrder(build)) {
+              const blobCheck = await verifyBlobObjectIntegrity('archives', storageKey, build.archiveSize, true);
+              archiveAvailable = blobCheck.ok;
+            }
+            if (!archiveAvailable && isDurableStorageConfigured()) {
+              const remoteCheck = await verifyStorageObjectIntegrity(getArchivesBucket(), storageKey, build.archiveSize, true);
+              archiveAvailable = remoteCheck.ok;
+            }
+            if (!archiveAvailable && !preferredBlobOrder(build) && isVercelBlobConfigured()) {
+              const blobCheck = await verifyBlobObjectIntegrity('archives', storageKey, build.archiveSize, true);
+              archiveAvailable = blobCheck.ok;
+            }
           } else if (archivePath) {
-            archiveAvailable = await ensureRemoteObjectLocal(
-              getArchivesBucket(),
-              storageKey,
-              archivePath,
-            );
+            archiveAvailable = await ensureDualObjectLocal('archives', storageKey, archivePath, build);
           }
         }
         if (!archivePath || !archiveAvailable) {
@@ -3757,6 +4210,16 @@ export function registerPlatformApp(
           res.status(404).json({ error: 'Build introuvable.' });
           return;
         }
+        if (isVercelBlobConfigured()) {
+          await Promise.all([
+            deleteBlobObjects('archives', [
+              build.archiveStorageKey || queuedArchiveStorageKey(buildId),
+              buildSourceArchiveStorageKey(build.projectId, build.version),
+            ]),
+            deleteBlobPrefix('builds', buildOutputStoragePrefix(build.projectId, build.version)),
+            deleteBlobPrefix('builds', `sources/${build.projectId}/v${build.version}`),
+          ]);
+        }
         if (isDurableStorageConfigured()) {
           const [delBuild, delJob] = await Promise.all([
             deleteBuildDbDetailed(buildId),
@@ -3940,10 +4403,11 @@ export function registerPlatformApp(
       return;
     }
     let manifest = readSourceManifest(resolved.build.projectId, resolved.build.version);
-    if (!manifest && isDurableStorageConfigured()) {
-      const buf = await downloadStorageObject(
-        getBuildsBucket(),
+    if (!manifest && isAnyRemoteStorageConfigured()) {
+      const buf = await downloadDualObject(
+        'builds',
         buildSourceManifestStorageKey(resolved.build.projectId, resolved.build.version),
+        resolved.build,
       );
       if (buf) {
         try {
@@ -3993,11 +4457,12 @@ export function registerPlatformApp(
       res.status(403).json({ error: 'Chemin non autorisé.' });
       return;
     }
-    if (!fs.existsSync(target) && isDurableStorageConfigured()) {
-      await ensureRemoteObjectLocal(
-        getBuildsBucket(),
+    if (!fs.existsSync(target) && isAnyRemoteStorageConfigured()) {
+      await ensureDualObjectLocal(
+        'builds',
         `${buildSourceFilesStoragePrefix(resolved.build.projectId, resolved.build.version)}/${relPath}`,
         target,
+        resolved.build,
       );
     }
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
@@ -4073,11 +4538,12 @@ export function registerPlatformApp(
       res.status(403).type('text/plain').send('Chemin non autorisé.');
       return;
     }
-    if (!fs.existsSync(target) && isDurableStorageConfigured()) {
-      await ensureRemoteObjectLocal(
-        getBuildsBucket(),
+    if (!fs.existsSync(target) && isAnyRemoteStorageConfigured()) {
+      await ensureDualObjectLocal(
+        'builds',
         `${buildSourceFilesStoragePrefix(resolved.build.projectId, resolved.build.version)}/${relPath}`,
         target,
+        resolved.build,
       );
     }
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
@@ -4103,11 +4569,12 @@ export function registerPlatformApp(
       return;
     }
     const archivePath = getBuildSourceArchivePath(resolved.build.projectId, resolved.build.version);
-    if (archivePath && !fs.existsSync(archivePath) && isDurableStorageConfigured()) {
-      await ensureRemoteObjectLocal(
-        getArchivesBucket(),
+    if (archivePath && !fs.existsSync(archivePath) && isAnyRemoteStorageConfigured()) {
+      await ensureDualObjectLocal(
+        'archives',
         buildSourceArchiveStorageKey(resolved.build.projectId, resolved.build.version),
         archivePath,
+        resolved.build,
       );
     }
     if (!archivePath || !fs.existsSync(archivePath)) {
@@ -4155,11 +4622,12 @@ export function registerPlatformApp(
       });
       return;
     }
-    if (isDurableStorageConfigured()) {
-      await downloadDirectoryFromStorage(
-        getBuildsBucket(),
+    if (isAnyRemoteStorageConfigured()) {
+      await downloadDualDirectory(
+        'builds',
         buildOutputStoragePrefix(build.projectId, build.version),
         ready.outDir,
+        build,
       );
     }
     try {
@@ -4217,11 +4685,12 @@ export function registerPlatformApp(
     })();
     if (cleanRel && !cleanRel.includes('\0') && !cleanRel.split('/').includes('..')) {
       const target = resolveConfinedPath(ready.outDir, cleanRel);
-      if (target && !fs.existsSync(target) && isDurableStorageConfigured()) {
-        await ensureRemoteObjectLocal(
-          getBuildsBucket(),
+      if (target && !fs.existsSync(target) && isAnyRemoteStorageConfigured()) {
+        await ensureDualObjectLocal(
+          'builds',
           `${buildOutputStoragePrefix(build.projectId, build.version)}/${cleanRel}`,
           target,
+          build,
         );
       }
     }
