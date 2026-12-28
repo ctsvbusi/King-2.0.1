@@ -224,8 +224,15 @@ export interface ServerDiagnostics {
     storageChecks?: {
       archivesBucketOk: boolean;
       archivesBucketCode?: string;
+      archivesBucketMessage?: string;
+      archivesBucketPublic?: boolean;
+      archivesBucketFromEnv?: boolean;
       buildsBucketOk: boolean;
       buildsBucketCode?: string;
+      buildsBucketMessage?: string;
+      buildsBucketPublic?: boolean;
+      buildsBucketFromEnv?: boolean;
+      supabaseProjectHost?: string;
       tables: Record<string, { ok: boolean; code?: string }>;
     };
     planSizeLimitNote?: string;

@@ -212,8 +212,15 @@ export interface ServerDiagnostics {
     storageChecks?: {
       archivesBucketOk: boolean;
       archivesBucketCode?: string;
+      archivesBucketMessage?: string;
+      archivesBucketPublic?: boolean;
+      archivesBucketFromEnv?: boolean;
       buildsBucketOk: boolean;
       buildsBucketCode?: string;
+      buildsBucketMessage?: string;
+      buildsBucketPublic?: boolean;
+      buildsBucketFromEnv?: boolean;
+      supabaseProjectHost?: string;
       tables: Record<string, { ok: boolean; code?: string }>;
     };
     planSizeLimitNote?: string;
@@ -530,11 +537,15 @@ async function uploadFileTusDirect(
   });
   if (!createRes.ok) {
     const txt = await createRes.text().catch(() => '');
+    const lower = txt.toLowerCase();
+    const isBucketMissing = lower.includes('bucket not found') || (lower.includes('bucket') && lower.includes('not found'));
     throw new BuildApiError(
-      createRes.status === 413
-        ? 'Fichier refusé par Supabase Storage (limite globale 50 Mo sur plan Free ; plan Pro requis pour 50–65 Mo).'
-        : `Initialisation TUS refusée par Supabase Storage (HTTP ${createRes.status})${txt ? ` : ${txt.slice(0, 120)}` : ''}.`,
-      createRes.status,
+      isBucketMissing
+        ? `Bucket Supabase Storage « ${init.bucket} » introuvable (HTTP ${createRes.status}). Créez ce bucket privé ou exécutez la migration 007 dans Supabase SQL Editor.`
+        : createRes.status === 413
+          ? 'Fichier refusé par Supabase Storage (limite globale 50 Mo sur plan Free ; plan Pro requis pour 50–65 Mo).'
+          : `Initialisation TUS refusée par Supabase Storage (HTTP ${createRes.status})${txt ? ` : ${txt.slice(0, 120)}` : ''}.`,
+      isBucketMissing ? 503 : createRes.status,
       createRes.status === 413 ? 'archive_too_large' : 'storage_error',
       'storage',
     );
@@ -671,8 +682,16 @@ export async function uploadArchiveForBuild(
               );
               directUploaded = true;
             } catch (tusErr) {
-              // Surface explicit 4xx config/size errors instead of masking them
-              if (tusErr instanceof BuildApiError && (tusErr.status === 413 || tusErr.status === 415 || tusErr.status === 403 || tusErr.status === 404)) {
+              // Surface explicit config/bucket/size/MIME errors immediately instead of masking them
+              if (
+                tusErr instanceof BuildApiError &&
+                (tusErr.status === 413 ||
+                  tusErr.status === 415 ||
+                  tusErr.status === 403 ||
+                  tusErr.status === 404 ||
+                  tusErr.status === 503 ||
+                  /bucket.*introuvable|bucket not found/i.test(tusErr.message))
+              ) {
                 throw tusErr;
               }
               // Otherwise fall through to resumable 2 MB chunked proxy upload
@@ -718,11 +737,18 @@ export async function uploadArchiveForBuild(
             return record;
           }
         }
-      } else if (!directTried && (directInitRes.status === 413 || directInitRes.status === 401 || directInitRes.status === 403)) {
+      } else if (!directTried && (directInitRes.status === 413 || directInitRes.status === 401 || directInitRes.status === 403 || directInitRes.status === 502 || directInitRes.status === 503)) {
         await readApiResponse(directInitRes, 'Impossible d’initialiser l’envoi de l’archive', 'storage_error');
       }
     } catch (directErr) {
-      if (directErr instanceof BuildApiError && directErr.status >= 400 && directErr.status < 500 && directErr.status !== 404 && directErr.status !== 408 && directErr.status !== 429) {
+      if (
+        directErr instanceof BuildApiError &&
+        (
+          (directErr.status >= 400 && directErr.status < 500 && directErr.status !== 404 && directErr.status !== 408 && directErr.status !== 429) ||
+          directErr.status === 502 ||
+          directErr.status === 503
+        )
+      ) {
         throw directErr;
       }
       // Fallback transparently to resumable 2 MB chunked proxy upload

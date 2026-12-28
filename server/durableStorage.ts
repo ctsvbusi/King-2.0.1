@@ -75,24 +75,52 @@ export interface StorageIntegrityResult {
   zipMagicValid?: boolean;
 }
 
+export interface BucketProbeResult {
+  ok: boolean;
+  bucket: string;
+  status: number;
+  code?: StorageErrorCode;
+  message?: string;
+  isPublic?: boolean;
+  fileSizeLimit?: number | null;
+  allowedMimeTypes?: string[] | null;
+}
+
 export interface DurableHealthReport {
   archivesBucket: string;
   buildsBucket: string;
+  archivesBucketFromEnv: boolean;
+  buildsBucketFromEnv: boolean;
+  supabaseProjectHost?: string;
   archivesBucketOk: boolean;
   archivesBucketCode?: string;
+  archivesBucketMessage?: string;
+  archivesBucketPublic?: boolean;
   buildsBucketOk: boolean;
   buildsBucketCode?: string;
+  buildsBucketMessage?: string;
+  buildsBucketPublic?: boolean;
   tables: Record<string, { ok: boolean; code?: string }>;
 }
 
+const VALID_BUCKET_RE = /^[a-z0-9][a-z0-9._-]{1,62}$/i;
+
 export function getArchivesBucket(): string {
   const raw = (process.env.SUPABASE_ARCHIVES_BUCKET || '').trim();
-  return /^[a-z0-9][a-z0-9._-]{1,62}$/i.test(raw) ? raw : DEFAULT_ARCHIVES_BUCKET;
+  return VALID_BUCKET_RE.test(raw) ? raw : DEFAULT_ARCHIVES_BUCKET;
 }
 
 export function getBuildsBucket(): string {
   const raw = (process.env.SUPABASE_BUILDS_BUCKET || '').trim();
-  return /^[a-z0-9][a-z0-9._-]{1,62}$/i.test(raw) ? raw : DEFAULT_BUILDS_BUCKET;
+  return VALID_BUCKET_RE.test(raw) ? raw : DEFAULT_BUILDS_BUCKET;
+}
+
+export function isArchivesBucketEnvSet(): boolean {
+  return VALID_BUCKET_RE.test((process.env.SUPABASE_ARCHIVES_BUCKET || '').trim());
+}
+
+export function isBuildsBucketEnvSet(): boolean {
+  return VALID_BUCKET_RE.test((process.env.SUPABASE_BUILDS_BUCKET || '').trim());
 }
 
 export function isDurableStorageConfigured(): boolean {
@@ -171,6 +199,7 @@ function redactSecrets(text: string): string {
 async function parseSupabaseError(
   res: Response,
   kind: 'storage' | 'db',
+  bucketName?: string,
 ): Promise<{ code: StorageErrorCode; message: string }> {
   const status = res.status;
   let rawText = '';
@@ -182,6 +211,7 @@ async function parseSupabaseError(
 
   let detail = '';
   let pgCode = '';
+  let bodyStatusCode = '';
   try {
     const parsed = JSON.parse(rawText) as {
       error?: string;
@@ -192,30 +222,42 @@ async function parseSupabaseError(
     };
     detail = String(parsed.message || parsed.error || parsed.msg || '').trim();
     pgCode = String(parsed.code || '').trim();
+    bodyStatusCode = parsed.statusCode !== undefined ? String(parsed.statusCode).trim() : '';
   } catch {
     detail = rawText.trim().slice(0, 180);
   }
-  const combined = `${pgCode} ${detail}`.toLowerCase();
+  const combined = `${pgCode} ${bodyStatusCode} ${detail}`.toLowerCase();
+  const safeBucket = bucketName ? bucketName.replace(/[^a-z0-9._-]/gi, '').slice(0, 64) : '';
+  const bucketLabel = safeBucket ? `« ${safeBucket} » ` : '';
 
   if (kind === 'storage') {
+    // Supabase Storage frequently returns HTTP 400 (with JSON statusCode "404") for missing buckets!
+    const isNotFoundStatus = status === 404 || status === 400 || bodyStatusCode === '404';
     if (
-      status === 404 &&
-      (combined.includes('bucket') || combined.includes('not found'))
+      isNotFoundStatus &&
+      (
+        combined.includes('bucket not found') ||
+        combined.includes('nosuchbucket') ||
+        (combined.includes('bucket') && (combined.includes('not found') || combined.includes('does not exist')))
+      )
     ) {
-      if (combined.includes('bucket')) {
-        return {
-          code: 'bucket_not_found',
-          message:
-            'Bucket Supabase Storage introuvable (exécutez la migration 002 ou 007 dans Supabase SQL Editor).',
-        };
-      }
+      return {
+        code: 'bucket_not_found',
+        message: `Bucket Supabase Storage ${bucketLabel}introuvable (HTTP ${status}). Vérifiez le projet Supabase (SUPABASE_URL), créez le bucket privé ${bucketLabel || 'requis '}ou exécutez supabase/migrations/007_djassa_platform_persistence.sql dans Supabase SQL Editor.`,
+      };
+    }
+    if (
+      isNotFoundStatus &&
+      (combined.includes('object not found') || combined.includes('no such key') || (status === 404 && combined.includes('not found')))
+    ) {
       return {
         code: 'object_not_found',
-        message: 'Objet introuvable dans Supabase Storage.',
+        message: `Objet introuvable dans le bucket Supabase Storage ${bucketLabel}(HTTP ${status}).`,
       };
     }
     if (
       status === 413 ||
+      bodyStatusCode === '413' ||
       combined.includes('maximum allowed size') ||
       combined.includes('exceeded') ||
       combined.includes('payload too large') ||
@@ -229,6 +271,7 @@ async function parseSupabaseError(
     }
     if (
       status === 415 ||
+      bodyStatusCode === '415' ||
       combined.includes('mime type') ||
       combined.includes('content type') ||
       combined.includes('not supported')
@@ -236,14 +279,24 @@ async function parseSupabaseError(
       return {
         code: 'mime_type_not_allowed',
         message:
-          'Type MIME refusé par le bucket Supabase Storage (exécutez la migration 007 pour autoriser application/octet-stream et application/zip).',
+          `Type MIME refusé par le bucket Supabase Storage ${bucketLabel}(exécutez la migration 007 pour autoriser application/octet-stream et application/zip).`,
       };
     }
-    if (status === 401 || status === 403 || combined.includes('signature verification') || combined.includes('row-level security') || combined.includes('unauthorized')) {
+    if (
+      status === 401 ||
+      status === 403 ||
+      bodyStatusCode === '401' ||
+      bodyStatusCode === '403' ||
+      combined.includes('signature verification') ||
+      combined.includes('invalid jwt') ||
+      combined.includes('row-level security') ||
+      combined.includes('unauthorized') ||
+      combined.includes('permission denied')
+    ) {
       return {
         code: 'unauthorized_or_bad_key',
         message:
-          'Accès refusé par Supabase Storage (vérifiez que SUPABASE_SERVICE_ROLE_KEY est bien la clé service_role serveur et non la clé anon).',
+          `Accès refusé au bucket Supabase Storage ${bucketLabel}(HTTP ${status}). Vérifiez que SUPABASE_SERVICE_ROLE_KEY correspond bien à la clé service_role serveur de ce projet Supabase (et non à la clé anon).`,
       };
     }
     if (status === 408 || status === 504) {
@@ -255,8 +308,8 @@ async function parseSupabaseError(
     return {
       code: 'storage_error',
       message: detail
-        ? `Erreur Supabase Storage (HTTP ${status}) : ${redactSecrets(detail)}`
-        : `Erreur Supabase Storage (HTTP ${status}).`,
+        ? `Erreur Supabase Storage ${bucketLabel}(HTTP ${status}) : ${redactSecrets(detail)}`
+        : `Erreur Supabase Storage ${bucketLabel}(HTTP ${status}).`,
     };
   }
 
@@ -571,7 +624,7 @@ export async function uploadStorageObjectDetailed(
         await sleep(retryDelays[attempt]);
         continue;
       }
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       console.error(`[djassa-storage] POST ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
       return { ok: false, status: res.status, code: parsed.code, message: parsed.message };
     } catch (err) {
@@ -690,7 +743,7 @@ export async function uploadStorageFileTus(
       }
 
       if (!createRes.ok) {
-        const parsed = await parseSupabaseError(createRes, 'storage');
+        const parsed = await parseSupabaseError(createRes, 'storage', bucket);
         console.error(`[djassa-tus] POST create ${bucket}/${key} failed (${createRes.status} ${parsed.code}): ${parsed.message}`);
         return { ok: false, status: createRes.status, code: parsed.code, message: parsed.message };
       }
@@ -783,7 +836,7 @@ export async function uploadStorageFileTus(
             await sleep(retryDelays[attempt]);
             continue;
           }
-          const parsed = await parseSupabaseError(patchRes, 'storage');
+          const parsed = await parseSupabaseError(patchRes, 'storage', bucket);
           console.error(`[djassa-tus] PATCH ${bucket}/${key} @${offset} failed (${patchRes.status} ${parsed.code}): ${parsed.message}`);
           return { ok: false, status: patchRes.status, code: parsed.code, message: parsed.message };
         } catch (err) {
@@ -851,7 +904,7 @@ export async function createSignedUploadUrlDetailed(
       signal: controller.signal,
     });
     if (!res.ok) {
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       console.error(`[djassa-storage] sign-upload ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
       return { ok: false, status: res.status, code: parsed.code, message: parsed.message };
     }
@@ -934,7 +987,7 @@ export async function verifyStorageObjectIntegrity(
       signal: controller.signal,
     });
     if (!res.ok) {
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       return { ok: false, status: res.status, code: parsed.code, message: parsed.message };
     }
 
@@ -1030,7 +1083,7 @@ export async function downloadStorageObject(
         continue;
       }
       if (res.status !== 404) {
-        const parsed = await parseSupabaseError(res, 'storage');
+        const parsed = await parseSupabaseError(res, 'storage', bucket);
         console.error(`[djassa-storage] GET ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
       }
       return null;
@@ -1067,7 +1120,7 @@ export async function deleteStorageObjects(bucket: string, rawKeys: string[]): P
       signal: controller.signal,
     });
     if (!res.ok) {
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       console.error(`[djassa-storage] DELETE ${bucket} failed (${res.status} ${parsed.code}): ${parsed.message}`);
     }
     return res.ok;
@@ -1100,7 +1153,7 @@ export async function listStorageObjects(
       signal: controller.signal,
     });
     if (!res.ok) {
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       console.error(`[djassa-storage] LIST ${bucket}/${prefix} failed (${res.status} ${parsed.code}): ${parsed.message}`);
       return [];
     }
@@ -1178,7 +1231,7 @@ export async function createSignedStorageUrl(
       signal: controller.signal,
     });
     if (!res.ok) {
-      const parsed = await parseSupabaseError(res, 'storage');
+      const parsed = await parseSupabaseError(res, 'storage', bucket);
       console.error(`[djassa-storage] sign-download ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
       return null;
     }
@@ -1343,6 +1396,65 @@ export async function uploadDirectoryToStorage(
   return { uploaded, failed, truncated };
 }
 
+export async function probeStorageBucket(bucket: string): Promise<BucketProbeResult> {
+  const cfg = getBaseUrlAndKey();
+  if (!cfg) {
+    return {
+      ok: false,
+      bucket,
+      status: 0,
+      code: 'invalid_config',
+      message: 'Supabase non configuré côté serveur (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).',
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${cfg.baseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`, {
+      method: 'GET',
+      headers: {
+        apikey: cfg.serviceRoleKey,
+        Authorization: `Bearer ${cfg.serviceRoleKey}`,
+      },
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      const meta = (await res.json().catch(() => null)) as {
+        public?: boolean;
+        file_size_limit?: number | null;
+        allowed_mime_types?: string[] | null;
+      } | null;
+      return {
+        ok: true,
+        bucket,
+        status: res.status,
+        isPublic: typeof meta?.public === 'boolean' ? meta.public : undefined,
+        fileSizeLimit: meta?.file_size_limit ?? null,
+        allowedMimeTypes: meta?.allowed_mime_types ?? null,
+      };
+    }
+    const parsed = await parseSupabaseError(res, 'storage', bucket);
+    return {
+      ok: false,
+      bucket,
+      status: res.status,
+      code: parsed.code,
+      message: parsed.message,
+    };
+  } catch (err) {
+    const classified = classifyFetchError(err, `Supabase Storage (${bucket})`);
+    return {
+      ok: false,
+      bucket,
+      status: 0,
+      code: classified.code,
+      message: classified.message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Lightweight live health check for admin diagnostics — probes both private
  * buckets and all 4 durable PostgreSQL tables without exposing secrets.
@@ -1350,6 +1462,9 @@ export async function uploadDirectoryToStorage(
 export async function checkDurableHealth(): Promise<DurableHealthReport> {
   const archivesBucket = getArchivesBucket();
   const buildsBucket = getBuildsBucket();
+  const archivesBucketFromEnv = isArchivesBucketEnvSet();
+  const buildsBucketFromEnv = isBuildsBucketEnvSet();
+  const supabaseProjectHost = getSupabaseStatus().supabaseProjectHost;
   const cfg = getBaseUrlAndKey();
   const tableNames = [
     'djassa_upload_sessions',
@@ -1364,35 +1479,18 @@ export async function checkDurableHealth(): Promise<DurableHealthReport> {
     return {
       archivesBucket,
       buildsBucket,
+      archivesBucketFromEnv,
+      buildsBucketFromEnv,
+      supabaseProjectHost,
       archivesBucketOk: false,
       archivesBucketCode: 'invalid_config',
+      archivesBucketMessage: 'Supabase non configuré côté serveur.',
       buildsBucketOk: false,
       buildsBucketCode: 'invalid_config',
+      buildsBucketMessage: 'Supabase non configuré côté serveur.',
       tables,
     };
   }
-
-  const probeBucket = async (bucket: string): Promise<{ ok: boolean; code?: string }> => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    try {
-      const res = await fetch(`${cfg.baseUrl}/storage/v1/bucket/${encodeURIComponent(bucket)}`, {
-        method: 'GET',
-        headers: {
-          apikey: cfg.serviceRoleKey,
-          Authorization: `Bearer ${cfg.serviceRoleKey}`,
-        },
-        signal: controller.signal,
-      });
-      if (res.ok) return { ok: true };
-      const parsed = await parseSupabaseError(res, 'storage');
-      return { ok: false, code: parsed.code };
-    } catch (err) {
-      return { ok: false, code: classifyFetchError(err, 'Supabase Storage').code };
-    } finally {
-      clearTimeout(timer);
-    }
-  };
 
   const probeTable = async (table: string): Promise<{ ok: boolean; code?: string }> => {
     const res = await restRequest(`/rest/v1/${table}?select=*&limit=1`, {
@@ -1405,8 +1503,8 @@ export async function checkDurableHealth(): Promise<DurableHealthReport> {
   };
 
   const [archCheck, buildCheck, ...tableChecks] = await Promise.all([
-    probeBucket(archivesBucket),
-    probeBucket(buildsBucket),
+    probeStorageBucket(archivesBucket),
+    probeStorageBucket(buildsBucket),
     ...tableNames.map((t) => probeTable(t)),
   ]);
 
@@ -1418,10 +1516,17 @@ export async function checkDurableHealth(): Promise<DurableHealthReport> {
   return {
     archivesBucket,
     buildsBucket,
+    archivesBucketFromEnv,
+    buildsBucketFromEnv,
+    supabaseProjectHost,
     archivesBucketOk: archCheck.ok,
     archivesBucketCode: archCheck.code,
+    archivesBucketMessage: archCheck.message,
+    archivesBucketPublic: archCheck.isPublic,
     buildsBucketOk: buildCheck.ok,
     buildsBucketCode: buildCheck.code,
+    buildsBucketMessage: buildCheck.message,
+    buildsBucketPublic: buildCheck.isPublic,
     tables,
   };
 }
@@ -1470,8 +1575,9 @@ export async function upsertUploadSessionDbDetailed(
     return { ok: false, status: 0, code: 'invalid_config', message: 'Supabase non configuré.' };
   }
   const storedChunksPayload: Record<string, unknown> = { ...session.receivedChunks };
-  if (session.mode === 'direct') {
+  if (session.mode === 'direct' || session.buildId || session.expectedSha256 || session.objectKey) {
     storedChunksPayload.__direct = {
+      mode: session.mode || 'chunked',
       buildId: session.buildId,
       objectKey: session.objectKey,
       expectedSha256: session.expectedSha256,
@@ -1527,8 +1633,8 @@ export async function fetchUploadSessionDb(uploadId: string): Promise<DurableUpl
   if (row.received_chunks && typeof row.received_chunks === 'object') {
     const directMeta = row.received_chunks.__direct;
     if (directMeta && typeof directMeta === 'object') {
-      const dm = directMeta as { buildId?: unknown; objectKey?: unknown; expectedSha256?: unknown };
-      mode = 'direct';
+      const dm = directMeta as { mode?: unknown; buildId?: unknown; objectKey?: unknown; expectedSha256?: unknown };
+      mode = dm.mode === 'chunked' ? 'chunked' : 'direct';
       if (typeof dm.buildId === 'string') buildId = dm.buildId;
       if (typeof dm.objectKey === 'string') objectKey = dm.objectKey;
       if (typeof dm.expectedSha256 === 'string') expectedSha256 = dm.expectedSha256;

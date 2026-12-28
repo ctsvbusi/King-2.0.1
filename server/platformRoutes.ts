@@ -100,6 +100,7 @@ import {
   listBuildsDb,
   listQueueJobsDb,
   listSharedProjectsDb,
+  probeStorageBucket,
   queuedArchiveStorageKey,
   TUS_CHUNK_BYTES,
   TUS_THRESHOLD_BYTES,
@@ -2226,12 +2227,27 @@ export function registerPlatformApp(
       if (durable && durableHealth) {
         if (!durableHealth.archivesBucketOk) {
           warningParts.push(
-            `Bucket ${durableHealth.archivesBucket} inaccessible (${durableHealth.archivesBucketCode || 'erreur'}). Exécutez la migration 007.`,
+            durableHealth.archivesBucketMessage ||
+              `Bucket « ${durableHealth.archivesBucket} » inaccessible (${durableHealth.archivesBucketCode || 'erreur'}). Exécutez la migration 007.`,
+          );
+        } else if (durableHealth.archivesBucketPublic === true) {
+          warningParts.push(
+            `ALERTE SÉCURITÉ : le bucket « ${durableHealth.archivesBucket} » est PUBLIC. Passez-le en PRIVÉ (public = false) dans Supabase Storage.`,
           );
         }
         if (!durableHealth.buildsBucketOk) {
           warningParts.push(
-            `Bucket ${durableHealth.buildsBucket} inaccessible (${durableHealth.buildsBucketCode || 'erreur'}). Exécutez la migration 007.`,
+            durableHealth.buildsBucketMessage ||
+              `Bucket « ${durableHealth.buildsBucket} » inaccessible (${durableHealth.buildsBucketCode || 'erreur'}). Exécutez la migration 007.`,
+          );
+        } else if (durableHealth.buildsBucketPublic === true) {
+          warningParts.push(
+            `ALERTE SÉCURITÉ : le bucket « ${durableHealth.buildsBucket} » est PUBLIC. Passez-le en PRIVÉ (public = false) dans Supabase Storage.`,
+          );
+        }
+        if (!durableHealth.archivesBucketFromEnv || !durableHealth.buildsBucketFromEnv) {
+          warningParts.push(
+            'Variables explicites recommandées sur Vercel : SUPABASE_ARCHIVES_BUCKET=klipora-project-archives et SUPABASE_BUILDS_BUCKET=klipora-builds.',
           );
         }
         const missingTables = Object.entries(durableHealth.tables)
@@ -2295,8 +2311,15 @@ export function registerPlatformApp(
             ? {
                 archivesBucketOk: durableHealth.archivesBucketOk,
                 archivesBucketCode: durableHealth.archivesBucketCode,
+                archivesBucketMessage: durableHealth.archivesBucketMessage,
+                archivesBucketPublic: durableHealth.archivesBucketPublic,
+                archivesBucketFromEnv: durableHealth.archivesBucketFromEnv,
                 buildsBucketOk: durableHealth.buildsBucketOk,
                 buildsBucketCode: durableHealth.buildsBucketCode,
+                buildsBucketMessage: durableHealth.buildsBucketMessage,
+                buildsBucketPublic: durableHealth.buildsBucketPublic,
+                buildsBucketFromEnv: durableHealth.buildsBucketFromEnv,
+                supabaseProjectHost: durableHealth.supabaseProjectHost,
                 tables: durableHealth.tables,
               }
             : undefined,
@@ -2639,6 +2662,14 @@ export function registerPlatformApp(
           return;
         }
 
+        // Idempotency guard: if direct-complete is retried after a dropped response, return the existing build
+        const existingBuild = await getBuildWithHydration(session.buildId);
+        if (existingBuild) {
+          await cleanupUploadSession(uploadId);
+          res.status(200).json(existingBuild);
+          return;
+        }
+
         const bucket = getArchivesBucket();
         const integrity = await verifyStorageObjectIntegrity(
           bucket,
@@ -2762,8 +2793,31 @@ export function registerPlatformApp(
             ? body.expectedSha256.trim().toLowerCase()
             : undefined;
         const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+        const buildId = generateBuildId();
 
-        if (!isDurableStorageConfigured()) {
+        if (isDurableStorageConfigured()) {
+          const bucketProbe = await probeStorageBucket(getArchivesBucket());
+          if (!bucketProbe.ok) {
+            res.status(mapStorageOpToHttpStatus(bucketProbe)).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: bucketProbe.code || 'storage_error',
+              error:
+                bucketProbe.message ||
+                `Bucket Supabase Storage « ${getArchivesBucket()} » inaccessible.`,
+            });
+            return;
+          }
+          if (bucketProbe.isPublic === true) {
+            res.status(502).json({
+              errorCode: 'storage_error',
+              errorOrigin: 'storage',
+              storageErrorCode: 'rls_or_permission_denied',
+              error: `Le bucket « ${getArchivesBucket()} » est configuré en PUBLIC. Passez-le en PRIVÉ (public = false) dans Supabase Storage avant d’importer des archives.`,
+            });
+            return;
+          }
+        } else {
           const sessionDir = getUploadSessionDir(uploadId);
           if (!sessionDir) {
             res.status(500).json({
@@ -2801,6 +2855,7 @@ export function registerPlatformApp(
           createdAtMs: now,
           updatedAtMs: now,
           mode: 'chunked',
+          buildId,
           expectedSha256,
         });
         if (!saveRes.ok) {
@@ -3028,7 +3083,20 @@ export function registerPlatformApp(
           }
         }
 
-        const buildId = generateBuildId();
+        const buildId = session.buildId || generateBuildId();
+        // Idempotency guard: prevent duplicate imports if complete() is retried after a dropped response
+        if (session.buildId) {
+          const existingBuild = await getBuildWithHydration(session.buildId);
+          if (existingBuild) {
+            await cleanupUploadSession(uploadId);
+            res.status(200).json(existingBuild);
+            return;
+          }
+        } else {
+          session.buildId = buildId;
+          session.updatedAtMs = Date.now();
+          await saveUploadSession(session);
+        }
         const version = await getNextVersionDurable(session.projectId);
         const archivePath = getQueuedArchivePath(buildId);
         if (!archivePath) {

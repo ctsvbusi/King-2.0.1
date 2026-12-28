@@ -17,6 +17,9 @@ export interface SupabaseStatus {
   hasServiceRoleKey: boolean;
   hasAnonKey: boolean;
   storageBucketConfigured: boolean;
+  archivesBucketEnvConfigured?: boolean;
+  buildsBucketEnvConfigured?: boolean;
+  supabaseProjectHost?: string;
 }
 
 const BLOCKED_HOST_PATTERNS = [
@@ -84,20 +87,27 @@ export function getSupabaseStatus(): SupabaseStatus {
     ''
   ).trim();
   const urlCheck = validateSupabaseUrl(url);
+  const archivesEnv = (process.env.SUPABASE_ARCHIVES_BUCKET || '').trim();
+  const buildsEnv = (process.env.SUPABASE_BUILDS_BUCKET || '').trim();
+  let supabaseProjectHost: string | undefined;
+  if (urlCheck.ok && urlCheck.normalized) {
+    try {
+      supabaseProjectHost = new URL(urlCheck.normalized).host;
+    } catch {
+      supabaseProjectHost = undefined;
+    }
+  }
   return {
     configured: Boolean(urlCheck.ok && serviceRoleKey.length > 20),
     hasUrl: urlCheck.ok,
     urlValidReason: urlCheck.ok ? undefined : urlCheck.reason,
     hasServiceRoleKey: serviceRoleKey.length > 20,
     hasAnonKey: anonKey.length > 20,
-    storageBucketConfigured: Boolean(
-      (
-        process.env.SUPABASE_ARCHIVES_BUCKET ||
-        process.env.SUPABASE_BUILDS_BUCKET ||
-        process.env.SUPABASE_STORAGE_BUCKET ||
-        ''
-      ).trim(),
-    ),
+    // Strictly check the dedicated archive/build bucket env vars (never SUPABASE_STORAGE_BUCKET)
+    storageBucketConfigured: Boolean(archivesEnv && buildsEnv),
+    archivesBucketEnvConfigured: Boolean(archivesEnv),
+    buildsBucketEnvConfigured: Boolean(buildsEnv),
+    supabaseProjectHost,
   };
 }
 
