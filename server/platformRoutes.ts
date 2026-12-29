@@ -1383,13 +1383,31 @@ export function registerPlatformApp(
       const minutes = Math.round((nowMs - updatedMs) / 60_000);
       const reason = `Délai d’attente dépassé (${minutes} min sans réponse du worker de compilation). La tâche a été marquée en échec pour éviter un blocage permanent — vous pouvez la relancer.`;
       try {
+        const build = await getBuildWithHydration(job.buildId);
+        if (build?.buildStatus === 'succeeded') {
+          await persistQueueJobUpdate(job.buildId, {
+            status: 'completed',
+            workerPid: undefined,
+            lastError: undefined,
+          });
+          recovered += 1;
+          continue;
+        }
+        if (build?.buildStatus === 'failed') {
+          await persistQueueJobUpdate(job.buildId, {
+            status: 'failed',
+            workerPid: undefined,
+            lastError: build.errorMessage || job.lastError || reason,
+          });
+          recovered += 1;
+          continue;
+        }
         await persistQueueJobUpdate(job.buildId, {
           status: 'failed',
           workerPid: undefined,
           lastError: reason,
         });
-        const build = await getBuildWithHydration(job.buildId);
-        if (build && build.buildStatus !== 'succeeded' && build.buildStatus !== 'failed') {
+        if (build) {
           await persistBuildUpdate(job.buildId, {
             buildStatus: 'failed',
             errorCode: 'server_error',

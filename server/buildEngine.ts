@@ -191,10 +191,45 @@ function commandExists(cmd: string): boolean {
   return findExecutable(cmd) !== null;
 }
 
+function prependDirToPath(basePath: string | undefined, dir: string | null | undefined): string {
+  const safeBase = basePath || buildSafePath();
+  if (!dir) return safeBase;
+  const parts = [dir, ...safeBase.split(path.delimiter)].filter(Boolean);
+  const seen = new Set<string>();
+  return parts
+    .filter((p) => {
+      if (seen.has(p)) return false;
+      seen.add(p);
+      return true;
+    })
+    .join(path.delimiter);
+}
+
+function buildToolEnv(baseEnv: NodeJS.ProcessEnv, binPath: string): NodeJS.ProcessEnv {
+  const binDir = path.isAbsolute(binPath) ? path.dirname(binPath) : null;
+  if (!binDir) return baseEnv;
+  return {
+    ...baseEnv,
+    PATH: prependDirToPath(baseEnv.PATH, binDir),
+  };
+}
+
 function resolveUsablePackageManager(preferred: PackageManagerKind): PackageManagerKind {
   if (preferred === 'npm') return 'npm';
   if (commandExists(preferred)) return preferred;
   return 'npm';
+}
+
+function isSpawnEnoentError(res: ExecResult): boolean {
+  return !res.timedOut && res.exitCode !== 0 && /\bspawn\s+\S+\s+ENOENT\b|\bENOENT\b.*(bun|pnpm|yarn|npm)/i.test(`${res.stderr}\n${res.stdout}`);
+}
+
+function isNetworkInstallError(res: ExecResult): boolean {
+  return /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|CERT_|SELF_SIGNED_CERT/i.test(`${res.stderr}\n${res.stdout}`);
+}
+
+function isPeerConflictError(res: ExecResult): boolean {
+  return /ERESOLVE|peer dep|Could not resolve dependency/i.test(`${res.stderr}\n${res.stdout}`);
 }
 
 async function probeSingleTool(cmd: string, versionArgs = ['-v']): Promise<ToolAvailability> {
@@ -209,7 +244,7 @@ async function probeSingleTool(cmd: string, versionArgs = ['-v']): Promise<ToolA
     const { stdout, stderr } = await execFileAsync(resolved, versionArgs, {
       timeout: 3000,
       shell: false,
-      env: { PATH: buildSafePath() },
+      env: { PATH: buildSafePath(path.dirname(resolved)) },
     });
     const firstLine = `${stdout}\n${stderr}`.trim().split(/\r?\n/)[0]?.trim() || null;
     return {
@@ -1103,43 +1138,84 @@ export async function runProjectBuild(
     const buildEnv = createIsolatedEnv(workDir, projectDir, 'production');
 
     // Step 1: Install dependencies (including devDependencies like Vite, TypeScript, Tailwind CSS) inside isolated temp env
-    log('install', 'info', `Installation isolée des dépendances via ${pm} (scripts externes désactivés)...`);
-    let installArgs: string[];
-    if (pm === 'bun') {
-      installArgs = ['install', '--ignore-scripts'];
-    } else if (pm === 'pnpm') {
-      installArgs = ['install', '--ignore-scripts', '--prod=false'];
-    } else if (pm === 'yarn') {
-      installArgs = ['install', '--ignore-scripts', '--production=false'];
-    } else {
-      installArgs = ['install', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts'];
-    }
-
-    let installRes = await runIsolatedCommand(pm, installArgs, projectDir, installEnv, INSTALL_TIMEOUT_MS, (level, line) => {
+    let activePm: PackageManagerKind = pm;
+    const resolvePmCommand = (manager: PackageManagerKind): { bin: string; env: NodeJS.ProcessEnv } => {
+      const resolved = findExecutable(manager);
+      const bin = resolved || manager;
+      return { bin, env: buildToolEnv(installEnv, bin) };
+    };
+    const getInstallArgs = (manager: PackageManagerKind, legacyPeerDeps = false): string[] => {
+      if (manager === 'bun') {
+        return ['install', '--ignore-scripts'];
+      }
+      if (manager === 'pnpm') {
+        return ['install', '--ignore-scripts', '--prod=false'];
+      }
+      if (manager === 'yarn') {
+        return ['install', '--ignore-scripts', '--production=false'];
+      }
+      return legacyPeerDeps
+        ? ['install', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--legacy-peer-deps']
+        : ['install', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts'];
+    };
+    const onInstallLine = (level: 'info' | 'warn' | 'error', line: string) => {
       if (level !== 'info' || /added|packages|up to date/i.test(line)) {
         log('install', level, line);
       }
-    });
+    };
 
-    // If npm hits peer dependency resolution conflicts (common with React 19 ecosystems), retry once with --legacy-peer-deps
+    log('install', 'info', `Installation isolée des dépendances via ${activePm} (scripts externes désactivés)...`);
+    const primaryPm = resolvePmCommand(activePm);
+    let installRes = await runIsolatedCommand(
+      primaryPm.bin,
+      getInstallArgs(activePm),
+      projectDir,
+      primaryPm.env,
+      INSTALL_TIMEOUT_MS,
+      onInstallLine,
+    );
+
+    // If bun/pnpm/yarn fails to spawn (ENOENT) or hits a non-network install incompatibility (e.g. lockfile format/peer conflict), fall back to npm
     if (
       !installRes.timedOut &&
       installRes.exitCode !== 0 &&
-      pm === 'npm' &&
-      /ERESOLVE|peer dep|Could not resolve dependency/i.test(`${installRes.stderr}\n${installRes.stdout}`)
+      activePm !== 'npm' &&
+      (isSpawnEnoentError(installRes) || !isNetworkInstallError(installRes)) &&
+      commandExists('npm')
+    ) {
+      const reason = isSpawnEnoentError(installRes)
+        ? `Exécutable « ${activePm} » introuvable dans l’environnement isolé`
+        : `Échec d’installation via ${activePm}`;
+      log('install', 'warn', `${reason} — repli automatique vers npm...`);
+      activePm = 'npm';
+      syncState({ packageManager: activePm });
+      const npmPm = resolvePmCommand('npm');
+      installRes = await runIsolatedCommand(
+        npmPm.bin,
+        getInstallArgs('npm'),
+        projectDir,
+        npmPm.env,
+        INSTALL_TIMEOUT_MS,
+        onInstallLine,
+      );
+    }
+
+    // If npm hits peer dependency resolution conflicts (common with React 19 / Vite 8 ecosystems), retry once with --legacy-peer-deps
+    if (
+      !installRes.timedOut &&
+      installRes.exitCode !== 0 &&
+      activePm === 'npm' &&
+      isPeerConflictError(installRes)
     ) {
       log('install', 'warn', 'Conflit de dépendances peer détecté — nouvelle tentative avec --legacy-peer-deps...');
+      const npmPm = resolvePmCommand('npm');
       installRes = await runIsolatedCommand(
-        'npm',
-        ['install', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts', '--legacy-peer-deps'],
+        npmPm.bin,
+        getInstallArgs('npm', true),
         projectDir,
-        installEnv,
+        npmPm.env,
         INSTALL_TIMEOUT_MS,
-        (level, line) => {
-          if (level !== 'info' || /added|packages|up to date/i.test(line)) {
-            log('install', level, line);
-          }
-        },
+        onInstallLine,
       );
     }
 
@@ -1153,25 +1229,24 @@ export async function runProjectBuild(
     }
 
     if (installRes.exitCode !== 0) {
-      const combined = `${installRes.stderr}\n${installRes.stdout}`;
-      const isNetError = /ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|CERT_|SELF_SIGNED_CERT/i.test(combined);
+      const isNetError = isNetworkInstallError(installRes);
       const detail = summarizeErrorOutput(
         installRes.stdout,
         installRes.stderr,
-        `Échec de ${pm} install (code ${installRes.exitCode}).`,
+        `Échec de ${activePm} install (code ${installRes.exitCode}).`,
       );
       throw new BuildStageError(
         isNetError ? 'network_error' : 'dependency_install_error',
         'install',
         isNetError
-          ? `Erreur réseau lors de l'installation des dépendances (${pm}) : ${detail}`
+          ? `Erreur réseau lors de l'installation des dépendances (${activePm}) : ${detail}`
           : `Impossible d'installer les dépendances : ${detail}`,
         'install',
       );
     }
 
     log('install', 'info', 'Dépendances installées avec succès.');
-    syncState({ buildStatus: 'building' });
+    syncState({ buildStatus: 'building', packageManager: activePm });
 
     const previewBase = `/previews/${build.id}/`;
     const buildScript = pkg.scripts?.build ?? '';
@@ -1236,9 +1311,10 @@ export async function runProjectBuild(
           'warn',
           `Binaire natif manquant détecté (${missingNativeTargets.join(', ')}). Reconstruction contrôlée (liste blanche)...`,
         );
-        const rebuildEnv = { ...buildEnv, npm_config_ignore_scripts: 'false' };
+        const npmBin = findExecutable('npm') || 'npm';
+        const rebuildEnv = buildToolEnv({ ...buildEnv, npm_config_ignore_scripts: 'false' }, npmBin);
         await runIsolatedCommand(
-          'npm',
+          npmBin,
           ['rebuild', ...missingNativeTargets],
           projectDir,
           rebuildEnv,
@@ -1333,12 +1409,13 @@ export async function runProjectBuild(
         throw new BuildStageError('build_error', 'build', detail);
       }
     } else if (pkg.scripts?.build) {
-      log('build', 'info', `Exécution de la compilation via ${pm} run build...`);
+      log('build', 'info', `Exécution de la compilation via ${activePm} run build...`);
+      const buildPmBin = findExecutable(activePm) || activePm;
       const genericRes = await runIsolatedCommand(
-        pm,
+        buildPmBin,
         ['run', 'build'],
         projectDir,
-        buildEnv,
+        buildToolEnv(buildEnv, buildPmBin),
         BUILD_TIMEOUT_MS,
         (level, line) => log('build', level, line),
       );
@@ -1436,7 +1513,7 @@ export async function runProjectBuild(
     const completed = updateBuild(build.id, {
       mode: 'compiled',
       framework,
-      packageManager: pm,
+      packageManager: activePm,
       detectedTitle,
       detectedDescription,
       detectedTechStack: techStack,
