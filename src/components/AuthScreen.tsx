@@ -828,7 +828,7 @@ export function AuthScreen({
               {!mascotFailed ? (
                 <div className="pointer-events-none select-none absolute -right-4 sm:-right-2 bottom-0 w-[60%] max-w-[260px] aspect-[486/532]">
                   <img
-                    src="/assets/ky-auth-mascot.png"
+                    src="/assets/aistudio/file_00000000be5891f4930d5896a38e8b0f_d1a1649e.png"
                     alt="Mascotte King Yvan"
                     referrerPolicy="no-referrer"
                     onError={() => setMascotFailed(true)}
@@ -857,7 +857,7 @@ export function AuthScreen({
                 {!mascotFailed && (
                   <div className="pointer-events-none select-none w-[295px] xl:w-[335px] shrink-0 aspect-[486/532] -ml-10">
                     <img
-                      src="/assets/ky-auth-mascot.png"
+                      src="/assets/aistudio/file_00000000be5891f4930d5896a38e8b0f_d1a1649e.png"
                       alt="Mascotte King Yvan"
                       referrerPolicy="no-referrer"
                       onError={() => setMascotFailed(true)}
@@ -1264,8 +1264,8 @@ export function AuthScreen({
               </form>
               )}
 
-              {/* Optional Server Demo Access */}
-              {mode === 'login' && authStatus?.demoAuthEnabled && onDemoLogin && (
+              {/* Optional Server Demo Access (strictly disabled in production) */}
+              {mode === 'login' && !import.meta.env.PROD && authStatus?.demoAuthEnabled && onDemoLogin && (
                 <div className="space-y-3 pt-1">
                   <div className="flex items-center gap-3">
                     <span className="flex-1 h-px bg-white/14" />

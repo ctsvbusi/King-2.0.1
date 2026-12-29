@@ -317,6 +317,9 @@ export async function createSupabaseConfirmedUser(input: {
           error: 'Adresse e-mail invalide.',
         };
       }
+      console.warn(
+        `[supabase-auth] createUser failed (status=${error?.status ?? 'unknown'}, code=${error?.code ?? 'none'})`,
+      );
       return {
         ok: false,
         code: 'SUPABASE_ERROR',
@@ -328,7 +331,8 @@ export async function createSupabaseConfirmedUser(input: {
       uid: data.user.id,
       email: (data.user.email || cleanEmail).trim().toLowerCase(),
     };
-  } catch {
+  } catch (err) {
+    console.warn(`[supabase-auth] createUser exception (${err instanceof Error ? err.name : 'unknown'})`);
     return {
       ok: false,
       code: 'SUPABASE_ERROR',
@@ -397,8 +401,19 @@ export async function verifySupabaseUserPasswordWithUser(
       if (msg.includes('banned') || msg.includes('user_banned')) {
         return { ok: false, code: 'ACCOUNT_BANNED' };
       }
-      if (msg.includes('rate limit') || msg.includes('too many')) {
+      if (msg.includes('rate limit') || msg.includes('too many') || error?.status === 429) {
         return { ok: false, code: 'RATE_LIMITED' };
+      }
+      if (
+        (typeof error?.status === 'number' && error.status >= 500) ||
+        msg.includes('invalid api key') ||
+        msg.includes('fetch failed') ||
+        msg.includes('network')
+      ) {
+        console.warn(
+          `[supabase-auth] signInWithPassword unavailable (status=${error?.status ?? 'unknown'}, code=${error?.code ?? 'none'})`,
+        );
+        return { ok: false, code: 'UNAVAILABLE' };
       }
       return { ok: false, code: 'INVALID_CREDENTIALS' };
     }

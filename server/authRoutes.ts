@@ -15,6 +15,7 @@ import {
   hashPassword,
   isAdminClaimed,
   isEntityBlocked,
+  isServerlessRuntime,
   listBlockRecords,
   listPublicAccounts,
   listSecurityEvents,
@@ -28,6 +29,7 @@ import {
   revokeSessionById,
   revokeSessionByRawToken,
   sanitizePublicAccount,
+  SESSION_TTL_HOURS,
   upsertAccount,
   verifyPassword,
   type OtpPurpose,
@@ -36,8 +38,10 @@ import {
 import {
   clearSessionCookie,
   createRateLimiter,
+  ensureCsrfCookie,
   evaluateFormBotRisk,
   getClientIp,
+  isProductionRuntime,
   isTrustedProxyEnabled,
   issueFormChallenge,
   requireAdmin,
@@ -58,15 +62,19 @@ import {
   verifySupabaseUserPasswordWithUser,
 } from './supabaseAuthVerifier.ts';
 import {
+  checkSharedRateLimitInSupabase,
   fetchProfileFromSupabase,
   fetchProfileFromSupabaseResult,
   getSupabaseStatus,
+  liftBlockInSupabase,
   logSecurityEventToSupabase,
   revokeAllUserSessionsInSupabase,
+  revokeSessionByIdInSupabase,
   revokeSessionInSupabase,
   upsertBlockInSupabase,
   upsertProfileInSupabase,
-  upsertSessionInSupabase,
+  upsertProfileInSupabaseResult,
+  upsertSessionInSupabaseResult,
 } from './supabaseClient.ts';
 import { sha256Hex } from './securityStore.ts';
 import { isTurnstileConfigured, verifyTurnstileToken } from './turnstile.ts';
@@ -75,9 +83,18 @@ import type { Express } from 'express';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isDemoAuthAllowed(): boolean {
-  if (process.env.ALLOW_DEMO_AUTH === 'true') return true;
+  // Strictly disable demo accounts in production / Vercel regardless of ALLOW_DEMO_AUTH
+  if (
+    isProductionRuntime() ||
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.VERCEL === '1' ||
+    process.env.NODE_ENV === 'production'
+  ) {
+    return false;
+  }
   if (process.env.ALLOW_DEMO_AUTH === 'false') return false;
-  return process.env.NODE_ENV !== 'production';
+  if (process.env.ALLOW_DEMO_AUTH === 'true') return true;
+  return true;
 }
 
 function getConfiguredAdminEmail(): string | null {
@@ -161,7 +178,7 @@ export function ensureBootstrapAccounts(): void {
   }
 }
 
-async function syncSessionBestEffort(
+async function persistSessionAuthoritative(
   session: {
     id: string;
     userId: string;
@@ -174,11 +191,15 @@ async function syncSessionBestEffort(
     revokedAt?: string;
   },
   userEmail?: string,
-): Promise<void> {
+): Promise<boolean> {
+  if (!getSupabaseStatus().configured) {
+    return !isServerlessRuntime();
+  }
+  const cleanRef = userEmail ? userEmail.trim().toLowerCase() : session.userId;
   try {
-    await upsertSessionInSupabase({
+    const res = await upsertSessionInSupabaseResult({
       session_id: session.id,
-      user_ref: userEmail ? userEmail.trim().toLowerCase() : session.userId,
+      user_ref: cleanRef,
       role: session.role,
       token_hash: session.tokenHash,
       auth_provider: session.authProvider,
@@ -187,8 +208,9 @@ async function syncSessionBestEffort(
       expires_at: session.expiresAt,
       revoked_at: session.revokedAt ?? null,
     });
+    return res.ok;
   } catch {
-    // Non-blocking fallback when Supabase user_sessions table is not yet migrated
+    return false;
   }
 }
 
@@ -226,15 +248,30 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     riskPointsOnHit: 20,
   });
 
-  // Per-account hashed sliding window throttle (protects targeted accounts across rotating IPs)
+  // Per-account hashed sliding window throttle (shared via Supabase on Vercel serverless)
   const accountThrottleBuckets = new Map<string, { count: number; resetAt: number }>();
-  function checkAccountThrottle(
+  async function checkAccountThrottleAsync(
     scope: 'login' | 'reset' | 'verify_resend',
     email: string,
     maxAttempts: number,
     windowMs: number,
-  ): { allowed: boolean; retryAfterSec: number; count: number } {
+  ): Promise<{ allowed: boolean; retryAfterSec: number; count: number }> {
     const key = `${scope}:${crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex').slice(0, 24)}`;
+    const windowSeconds = Math.max(1, Math.ceil(windowMs / 1000));
+    if (isServerlessRuntime() && getSupabaseStatus().configured) {
+      const remote = await checkSharedRateLimitInSupabase({
+        bucketKey: `acct:${key}`,
+        windowSeconds,
+        maxRequests: maxAttempts,
+      });
+      if (remote) {
+        return {
+          allowed: remote.allowed,
+          retryAfterSec: remote.allowed ? 0 : windowSeconds,
+          count: remote.count,
+        };
+      }
+    }
     const now = Date.now();
     const cur = accountThrottleBuckets.get(key);
     if (!cur || cur.resetAt <= now) {
@@ -256,8 +293,9 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   }
 
   // Public signed form challenge token for honeypot + human timing verification
-  app.get('/api/security/challenge', (_req: Request, res: Response) => {
+  app.get('/api/security/challenge', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    ensureCsrfCookie(req, res);
     res.json(issueFormChallenge());
   });
 
@@ -316,7 +354,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       ip,
       userAgent: String(req.headers['user-agent'] || ''),
     });
-    syncSessionBestEffort(session);
+    void persistSessionAuthoritative(session, account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt);
     recordSecurityEvent({
       eventType: 'auth_login_success',
@@ -600,21 +638,13 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       { preserveExistingRole: preserveRoleOnUpsert && !remoteProfile && !isNewAccount },
     );
 
-    const sbTtlHours = isRemembered
-      ? account.role === 'admin'
-        ? 24
-        : 24 * 30
-      : account.role === 'admin'
-        ? 8
-        : 12;
-
     const { rawToken, session, isNewDevice } = createServerSession({
       userId: account.id,
       role: account.role,
       authProvider: 'supabase',
       ip,
       userAgent: String(req.headers['user-agent'] || ''),
-      ttlHours: sbTtlHours,
+      ttlHours: SESSION_TTL_HOURS,
     });
 
     const providerLabel = sb.signInProvider === 'google' ? 'Google OAuth' : 'E-mail';
@@ -645,8 +675,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       reason: ev.reason,
     });
 
-    await syncSessionBestEffort(session, account.email);
-    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
+    const sessionPersisted = await persistSessionAuthoritative(session, account.email);
+    if (!sessionPersisted && isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Impossible d’enregistrer votre session dans Supabase. Vérifiez la table user_sessions et réessayez.',
+      });
+      return;
+    }
+    setSessionCookie(req, res, rawToken, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: rawToken,
@@ -660,6 +696,12 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
 
   // One-time first-run admin setup/claim when ADMIN_PASSWORD is unset and demo auth is disabled
   app.post('/api/auth/admin-claim', requireSafeOriginHeader, loginLimiter, (req: Request, res: Response) => {
+    if (isProductionRuntime() || isServerlessRuntime()) {
+      res.status(403).json({
+        error: 'L’initialisation locale est désactivée en production. Configurez le compte administrateur via Supabase Auth.',
+      });
+      return;
+    }
     if (getEnvAdminPassword() || isAdminClaimed()) {
       res.status(409).json({ error: 'Le compte administrateur est déjà configuré.' });
       return;
@@ -711,7 +753,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       ip,
       userAgent: String(req.headers['user-agent'] || ''),
     });
-    syncSessionBestEffort(session);
+    void persistSessionAuthoritative(session, account.email);
     setSessionCookie(req, res, rawToken, session.expiresAt);
     res.status(201).json({
       token: rawToken,
@@ -738,7 +780,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       return;
     }
 
-    const acctLimit = checkAccountThrottle('login', cleanEmail, 10, 15 * 60_000);
+    const acctLimit = await checkAccountThrottleAsync('login', cleanEmail, 10, 15 * 60_000);
     if (!acctLimit.allowed) {
       res.setHeader('Retry-After', String(acctLimit.retryAfterSec));
       res.status(429).json({
@@ -1065,11 +1107,21 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
             error: 'Trop de tentatives détectées. Patientez quelques minutes avant de réessayer.',
           });
           return;
+        } else if (sbCheck.code === 'UNAVAILABLE' || sbCheck.code === 'NOT_CONFIGURED') {
+          res.status(503).json({
+            error: 'Service d’authentification Supabase temporairement indisponible. Vérifiez la configuration et réessayez.',
+          });
+          return;
         }
+      } else if (isServerlessRuntime()) {
+        res.status(503).json({
+          error: 'Supabase Auth n’est pas configuré sur le serveur Vercel (variables SUPABASE_URL / SUPABASE_ANON_KEY manquantes).',
+        });
+        return;
       }
 
-      // 3. Fallback for local accounts only when Supabase Auth is not configured or has no match
-      if (!valid && account && account.passwordHash) {
+      // 3. Fallback for local accounts only outside Vercel serverless
+      if (!valid && !isServerlessRuntime() && account && account.passwordHash) {
         valid = verifyPassword(cleanPass, account.passwordHash);
         authProvider = 'local';
       }
@@ -1170,7 +1222,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       authProvider,
       ip,
       userAgent: ua,
-      ttlHours: localTtlHours,
+      ttlHours: SESSION_TTL_HOURS,
     });
 
     account.lastActiveAt = new Date().toISOString();
@@ -1191,8 +1243,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         : 'Connexion réussie.',
     });
 
-    await syncSessionBestEffort(session, account.email);
-    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
+    const sessionPersisted = await persistSessionAuthoritative(session, account.email);
+    if (!sessionPersisted && isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Impossible d’enregistrer votre session dans Supabase. Vérifiez la table user_sessions et réessayez.',
+      });
+      return;
+    }
+    setSessionCookie(req, res, rawToken, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: rawToken,
@@ -1333,6 +1391,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
         return;
       }
       supabaseUid = created.uid;
+    } else if (isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Inscription indisponible : les variables SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY doivent être configurées sur Vercel.',
+      });
+      return;
     } else {
       passwordHash = hashPassword(password);
     }
@@ -1368,29 +1431,60 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       lastActiveAt: now,
     };
     upsertAccount(account);
-    await upsertProfileInSupabase({
-      supabase_uid: account.supabaseUid || null,
-      email: account.email,
-      display_name: account.name,
-      handle: account.handle,
-      phone: account.phone ?? null,
-      role: 'client',
-      status: 'active',
-      email_verified: true,
-      auth_provider: supabaseUid ? 'supabase' : 'local',
-    });
+    if (getSupabaseStatus().configured) {
+      const profileUpsert = await upsertProfileInSupabaseResult({
+        supabase_uid: account.supabaseUid || null,
+        email: account.email,
+        display_name: account.name,
+        handle: account.handle,
+        phone: account.phone ?? null,
+        role: 'client',
+        status: 'active',
+        email_verified: true,
+        auth_provider: supabaseUid ? 'supabase' : 'local',
+      });
+      if (!profileUpsert.ok && isServerlessRuntime()) {
+        // Verify whether auth.users trigger already created the profile row
+        const existingProfile = await fetchProfileFromSupabase({
+          supabaseUid: account.supabaseUid,
+          email: account.email,
+        });
+        if (!existingProfile) {
+          res.status(503).json({
+            error: 'Impossible d’enregistrer votre profil dans Supabase. Vérifiez la configuration de la base et réessayez.',
+          });
+          return;
+        }
+      }
+    }
 
-    const ttlHours = isRemembered ? 24 * 30 : 12;
     const { rawToken, session } = createServerSession({
       userId: account.id,
       role: 'client',
       authProvider: supabaseUid ? 'supabase' : 'local',
       ip,
       userAgent: String(req.headers['user-agent'] || ''),
-      ttlHours,
+      ttlHours: SESSION_TTL_HOURS,
     });
-    await syncSessionBestEffort(session, account.email);
-    setSessionCookie(req, res, rawToken, session.expiresAt, { sessionOnly: !isRemembered });
+    const sessionPersisted = await persistSessionAuthoritative(session, account.email);
+    if (!sessionPersisted && isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Impossible d’enregistrer votre session dans Supabase. Vérifiez la table user_sessions et réessayez.',
+      });
+      return;
+    }
+    setSessionCookie(req, res, rawToken, session.expiresAt);
+
+    // Best-effort browser Supabase Auth session tokens so client stays synced without a second login call
+    let supabaseSession:
+      | { accessToken: string; refreshToken: string; expiresAt?: number }
+      | undefined;
+    if (supabaseUid && isSupabaseAuthVerifierConfigured()) {
+      const sbSignIn = await verifySupabaseUserPasswordWithUser(email, password);
+      if (sbSignIn.ok && sbSignIn.session) {
+        supabaseSession = sbSignIn.session;
+      }
+    }
 
     const ev = recordSecurityEvent({
       eventType: 'auth_register_success',
@@ -1422,6 +1516,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       sessionId: session.id,
       expiresAt: session.expiresAt,
       isNewAccount: true,
+      ...(supabaseSession ? { supabaseSession } : {}),
       user: sanitizePublicAccount(account),
     });
   });
@@ -1841,6 +1936,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
   // Current authenticated user
   app.get('/api/auth/me', requireAuth, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    ensureCsrfCookie(req, res);
     const ctx = req.authCtx!;
     res.json({
       user: ctx.account
@@ -1858,11 +1954,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
   });
 
-  // Sliding session renewal (rotates token & refreshes HttpOnly cookie)
+  // Sliding session renewal (rotates token & refreshes HttpOnly cookie for 7 days)
   app.post('/api/auth/refresh', requireSafeOriginHeader, requireAuth, async (req: Request, res: Response) => {
     const ctx = req.authCtx!;
-    if (ctx.authProvider !== 'local' || !ctx.account) {
-      res.status(400).json({ error: 'Le renouvellement de jeton est géré par Supabase Auth.' });
+    if (!ctx.account) {
+      res.status(401).json({ error: 'Session invalide.' });
       return;
     }
     if (ctx.account.status !== 'active' || isEntityBlocked('user', ctx.account.id)) {
@@ -1877,11 +1973,18 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     const { rawToken, session } = createServerSession({
       userId: ctx.account.id,
       role: ctx.account.role,
-      authProvider: 'local',
+      authProvider: ctx.authProvider,
       ip: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
+      ttlHours: SESSION_TTL_HOURS,
     });
-    await syncSessionBestEffort(session, ctx.account.email);
+    const sessionPersisted = await persistSessionAuthoritative(session, ctx.account.email);
+    if (!sessionPersisted && isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Impossible de renouveler votre session dans Supabase.',
+      });
+      return;
+    }
     setSessionCookie(req, res, rawToken, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -2065,12 +2168,17 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       markAdminClaimed();
     }
     const revoked = revokeAllSessionsForUser(ctx.userId, 'Mise à jour des identifiants');
+    if (account.email) {
+      await revokeAllUserSessionsInSupabase(account.email);
+    }
+    await revokeAllUserSessionsInSupabase(ctx.userId);
     const { rawToken, session } = createServerSession({
       userId: account.id,
       role: account.role,
       authProvider: ctx.authProvider,
       ip: getClientIp(req),
       userAgent: String(req.headers['user-agent'] || ''),
+      ttlHours: SESSION_TTL_HOURS,
     });
     const changedLabel =
       wantsEmailChange && wantsPasswordChange
@@ -2089,7 +2197,13 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       decision: 'allowed',
       reason: `${changedLabel} (${revoked} session(s) précédente(s) révoquée(s)).`,
     });
-    syncSessionBestEffort(session);
+    const sessionPersisted = await persistSessionAuthoritative(session, account.email);
+    if (!sessionPersisted && isServerlessRuntime()) {
+      res.status(503).json({
+        error: 'Identifiants mis à jour, mais impossible d’ouvrir la nouvelle session dans Supabase. Reconnectez-vous.',
+      });
+      return;
+    }
     setSessionCookie(req, res, rawToken, session.expiresAt);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -2140,10 +2254,11 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/security/sessions/:sessionId/revoke', requireSafeOriginHeader, adminLimiter, requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/security/sessions/:sessionId/revoke', requireSafeOriginHeader, adminLimiter, requireAdmin, async (req: Request, res: Response) => {
     const { sessionId } = req.params;
-    const ok = revokeSessionById(sessionId, `Révoquée par ${req.authCtx!.name}`);
-    if (!ok) {
+    const localOk = revokeSessionById(sessionId, `Révoquée par ${req.authCtx!.name}`);
+    const remoteOk = await revokeSessionByIdInSupabase(sessionId);
+    if (!localOk && !remoteOk) {
       res.status(404).json({ error: 'Session introuvable.' });
       return;
     }
@@ -2161,9 +2276,14 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     res.json({ ok: true });
   });
 
-  app.post('/api/security/users/:userId/revoke-all', requireSafeOriginHeader, adminLimiter, requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/security/users/:userId/revoke-all', requireSafeOriginHeader, adminLimiter, requireAdmin, async (req: Request, res: Response) => {
     const { userId } = req.params;
     const count = revokeAllSessionsForUser(userId, `Révocation admin par ${req.authCtx!.name}`);
+    const targetAcc = findAccountById(userId);
+    await revokeAllUserSessionsInSupabase(userId);
+    if (targetAcc?.email) {
+      await revokeAllUserSessionsInSupabase(targetAcc.email);
+    }
     recordSecurityEvent({
       eventType: 'auth_session_revoked',
       userId: req.authCtx!.userId,
@@ -2178,7 +2298,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
     res.json({ ok: true, revokedCount: count });
   });
 
-  app.post('/api/security/blocks', requireSafeOriginHeader, adminLimiter, requireAdmin, (req: Request, res: Response) => {
+  app.post('/api/security/blocks', requireSafeOriginHeader, adminLimiter, requireAdmin, async (req: Request, res: Response) => {
     const body = (req.body || {}) as {
       entityType?: unknown;
       target?: unknown;
@@ -2240,7 +2360,7 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       reason: `Blocage ${permanent ? 'permanent' : 'temporaire'} créé (${entityType}) : ${reason}`,
     });
 
-    void upsertBlockInSupabase({
+    await upsertBlockInSupabase({
       block_id: block.id,
       entity_type: block.entityType,
       target: block.target,
@@ -2250,16 +2370,26 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       expires_at: block.expiresAt ?? null,
       created_by: block.createdBy,
     });
+    if (entityType === 'user') {
+      await revokeAllUserSessionsInSupabase(target);
+      const targetAcc = findAccountById(target);
+      if (targetAcc?.email) {
+        await revokeAllUserSessionsInSupabase(targetAcc.email);
+      }
+    } else if (entityType === 'session') {
+      await revokeSessionByIdInSupabase(target);
+    }
     res.status(201).json({ ok: true, block });
   });
 
-  app.delete('/api/security/blocks/:blockId', requireSafeOriginHeader, adminLimiter, requireAdmin, (req: Request, res: Response) => {
+  app.delete('/api/security/blocks/:blockId', requireSafeOriginHeader, adminLimiter, requireAdmin, async (req: Request, res: Response) => {
     const lifted = liftBlockRecord(req.params.blockId, req.authCtx!.email);
-    if (!lifted) {
+    const remoteLifted = await liftBlockInSupabase(req.params.blockId);
+    if (!lifted && !remoteLifted) {
       res.status(404).json({ error: 'Blocage introuvable.' });
       return;
     }
-    if (lifted.entityType === 'user') {
+    if (lifted?.entityType === 'user') {
       const acc = findAccountById(lifted.target);
       if (acc) {
         acc.status = 'active';
@@ -2277,9 +2407,9 @@ export function registerAuthAndSecurityRoutes(app: Express): void {
       method: req.method,
       riskScore: 10,
       decision: 'allowed',
-      reason: `Blocage ${lifted.id} levé par administrateur.`,
+      reason: `Blocage ${lifted?.id || req.params.blockId} levé par administrateur.`,
     });
-    res.json({ ok: true, block: lifted });
+    res.json({ ok: true, block: lifted || { id: req.params.blockId, status: 'lifted' } });
   });
 
   // Expose risk score snapshot for debugging (admin-only)

@@ -6,6 +6,12 @@ import { ensureStorageDirs, STORAGE_ROOT } from './buildStore.ts';
 export const SECURITY_STORE_PATH = path.join(STORAGE_ROOT, 'security-store.json');
 const MAX_SECURITY_EVENTS = 1000;
 const MAX_SESSIONS = 2000;
+export const SESSION_TTL_HOURS = 7 * 24; // 7 days
+export const SESSION_TTL_SECONDS = SESSION_TTL_HOURS * 3600;
+
+export function isServerlessRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
 
 export type SecurityRiskLevel = 'low' | 'medium' | 'high' | 'critical';
 export type SecurityDecision =
@@ -164,6 +170,10 @@ let inMemoryCache: SecurityStoreData | null = null;
 
 function readStore(): SecurityStoreData {
   if (inMemoryCache) return inMemoryCache;
+  if (isServerlessRuntime()) {
+    inMemoryCache = structuredClone(DEFAULT_STORE);
+    return inMemoryCache;
+  }
   try {
     if (!fs.existsSync(SECURITY_STORE_PATH)) {
       inMemoryCache = structuredClone(DEFAULT_STORE);
@@ -204,6 +214,10 @@ function readStore(): SecurityStoreData {
 
 function persistStore(store: SecurityStoreData): void {
   inMemoryCache = store;
+  if (isServerlessRuntime()) {
+    // Vercel filesystem is ephemeral/read-only; Supabase is the authoritative store.
+    return;
+  }
   try {
     ensureStorageDirs();
     const tmpPath = `${SECURITY_STORE_PATH}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -565,7 +579,7 @@ export function createServerSession(input: {
   const rawToken = `ky_${crypto.randomBytes(32).toString('base64url')}`;
   const tokenHash = sha256Hex(rawToken);
   const now = new Date();
-  const ttlMs = (input.ttlHours ?? (input.role === 'admin' ? 8 : 24 * 7)) * 3600_000;
+  const ttlMs = (input.ttlHours ?? SESSION_TTL_HOURS) * 3600_000;
   const uaSummary = (input.userAgent || 'Navigateur inconnu').slice(0, 120);
   const fp = sha256Hex(`${input.userId}:${uaSummary}`).slice(0, 16);
 
