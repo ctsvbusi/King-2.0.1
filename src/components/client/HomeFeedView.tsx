@@ -119,7 +119,7 @@ function LocalImportedPreviewFrame({ project }: { project: ProjectItem }) {
         title={project.title}
         srcDoc={state.srcDoc}
         sandbox="allow-scripts allow-forms allow-modals allow-popups allow-downloads"
-        className="w-full h-full border-0 bg-white"
+        className="block w-full h-full border-0 bg-white"
       />
     );
   }
@@ -130,7 +130,7 @@ function LocalImportedPreviewFrame({ project }: { project: ProjectItem }) {
         title={project.title}
         srcDoc={state.srcDoc}
         sandbox=""
-        className="w-full h-full border-0 bg-[#0D120F]"
+        className="block w-full h-full border-0 bg-[#0D120F]"
       />
     );
   }
@@ -147,9 +147,7 @@ function LocalImportedPreviewFrame({ project }: { project: ProjectItem }) {
 }
 
 const PC_VIRTUAL_WIDTH = 1280;
-const PC_CHROME_HEIGHT = 30;
 const PC_BASE_HEIGHT = 12;
-const PC_BEZEL_PAD = 6;
 
 function WebsitePcFrame({
   project,
@@ -161,51 +159,123 @@ function WebsitePcFrame({
   children: React.ReactNode;
 }) {
   const stageBoxRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
 
   useEffect(() => {
     const el = stageBoxRef.current;
     if (!el) return;
-    const update = () => {
+    const parent = el.parentElement;
+    const applySize = () => {
       const nextW = el.clientWidth;
-      const nextH = el.clientHeight;
+      let nextH = el.clientHeight;
+      const isMobileLayout = typeof window !== 'undefined' && window.innerWidth < 640;
+      if (isMobileLayout && parent) {
+        const cs = window.getComputedStyle(parent);
+        const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+        const gap = parseFloat(cs.rowGap) || 0;
+        let siblingsH = 0;
+        let visibleCount = 0;
+        for (const child of Array.from(parent.children)) {
+          if (child === el) continue;
+          const childEl = child as HTMLElement;
+          if (childEl.offsetHeight > 0 && window.getComputedStyle(childEl).position !== 'absolute') {
+            siblingsH += childEl.offsetHeight;
+            visibleCount += 1;
+          }
+        }
+        const totalGaps = visibleCount * gap;
+        nextH = Math.max(120, parent.clientHeight - padY - siblingsH - totalGaps);
+      }
       if (nextW > 0 && nextH > 0) {
-        setBoxSize({ w: nextW, h: nextH });
+        setBoxSize((prev) =>
+          Math.abs(prev.w - nextW) < 0.25 && Math.abs(prev.h - nextH) < 0.25
+            ? prev
+            : { w: nextW, h: nextH }
+        );
       }
     };
-    update();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(update);
+    applySize();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', applySize);
+      return () => window.removeEventListener('resize', applySize);
+    }
+    const ro = new ResizeObserver(applySize);
     ro.observe(el);
-    return () => ro.disconnect();
+    if (parent) ro.observe(parent);
+    window.addEventListener('resize', applySize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', applySize);
+    };
   }, []);
 
-  // Compute the largest true 16:10 PC monitor/laptop that fits cleanly inside the stage
-  const maxMonitorW = Math.max(240, Math.min(boxSize.w * 0.96, 1020));
-  const maxMonitorH = Math.max(160, boxSize.h - PC_BASE_HEIGHT - 8);
+  const ready = boxSize.w > 0 && boxSize.h > 0;
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const applySize = (nextW: number, nextH: number) => {
+      if (nextW > 0 && nextH > 0) {
+        setViewportSize((prev) =>
+          Math.abs(prev.w - nextW) < 0.25 && Math.abs(prev.h - nextH) < 0.25
+            ? prev
+            : { w: nextW, h: nextH }
+        );
+      }
+    };
+    const update = () => applySize(el.clientWidth, el.clientHeight);
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const cr = entries[0]?.contentRect;
+      if (cr && cr.width > 0 && cr.height > 0) {
+        applySize(cr.width, cr.height);
+      } else {
+        update();
+      }
+    });
+    ro.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [ready]);
+
+  // Maximize the true 16:10 laptop frame inside the available free space without overflowing
+  const isCompact = boxSize.w < 480;
+  const maxMonitorW = Math.min(boxSize.w, 1020);
+  const maxMonitorH = Math.max(110, boxSize.h - PC_BASE_HEIGHT);
   let monitorW = maxMonitorW;
-  let monitorH = Math.round(monitorW * (10 / 16));
+  let monitorH = monitorW * (10 / 16);
   if (monitorH > maxMonitorH) {
     monitorH = maxMonitorH;
-    monitorW = Math.round(monitorH * (16 / 10));
+    monitorW = monitorH * (16 / 10);
   }
 
-  const innerW = Math.max(160, monitorW - PC_BEZEL_PAD * 2);
-  const innerH = Math.max(100, monitorH - PC_BEZEL_PAD * 2 - PC_CHROME_HEIGHT);
-  const scale = innerW / PC_VIRTUAL_WIDTH;
-  const virtualHeight = Math.ceil(innerH / scale);
-
-  const ready = boxSize.w > 0 && boxSize.h > 0;
+  const bezelPad = isCompact ? 4 : 6;
+  const chromeHeight = isCompact ? 24 : 30;
+  const fallbackInnerW = Math.max(1, monitorW - bezelPad * 2 - 2);
+  const fallbackInnerH = Math.max(1, monitorH - bezelPad * 2 - chromeHeight - 2);
+  const screenW = viewportSize.w > 0 ? viewportSize.w : fallbackInnerW;
+  const screenH = viewportSize.h > 0 ? viewportSize.h : fallbackInnerH;
+  const scale = screenW / PC_VIRTUAL_WIDTH;
+  const virtualHeight = scale > 0 ? screenH / scale : 0;
 
   return (
     <div
       ref={stageBoxRef}
-      className="relative w-full h-full flex flex-col items-center justify-center"
+      className="relative w-full sm:h-full flex flex-col items-center justify-center shrink-0 sm:shrink"
       aria-label={`Aperçu PC de ${project.title}`}
     >
       {ready && (
         <div
-          className="flex flex-col items-center shrink-0"
+          className="flex flex-col items-center shrink-0 max-w-full"
           style={{ width: `${monitorW}px` }}
         >
           {/* PC Laptop Screen Bezel */}
@@ -213,24 +283,24 @@ function WebsitePcFrame({
             className="relative w-full flex flex-col rounded-t-xl sm:rounded-t-2xl rounded-b-[4px] bg-[#161C19] ring-1 ring-white/20 shadow-[0_32px_80px_-16px_rgba(0,0,0,0.95),0_0_0_1px_rgba(32,214,90,0.1)]"
             style={{
               height: `${monitorH}px`,
-              padding: `${PC_BEZEL_PAD}px`,
+              padding: `${bezelPad}px`,
             }}
           >
             {/* Inner PC Browser Window */}
             <div className="relative flex-1 min-h-0 w-full rounded-[7px] sm:rounded-[10px] overflow-hidden bg-[#070A08] flex flex-col border border-white/[0.06]">
               {/* Desktop Browser Chrome Bar */}
               <div
-                className="shrink-0 px-2.5 sm:px-3.5 bg-[#0D1310] border-b border-white/[0.08] flex items-center gap-2 sm:gap-3"
-                style={{ height: `${PC_CHROME_HEIGHT}px` }}
+                className="shrink-0 px-2 sm:px-3.5 bg-[#0D1310] border-b border-white/[0.08] flex items-center gap-2 sm:gap-3"
+                style={{ height: `${chromeHeight}px` }}
               >
-                <div className="flex items-center gap-1.5 shrink-0" aria-hidden="true">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#FF5F57]/90" />
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#FEBC2E]/90" />
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#28C840]/90" />
+                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0" aria-hidden="true">
+                  <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-[#FF5F57]/90" />
+                  <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-[#FEBC2E]/90" />
+                  <span className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-[#28C840]/90" />
                 </div>
-                <div className="flex-1 min-w-0 max-w-md mx-auto h-5 px-2.5 rounded-md bg-[#060908] border border-white/[0.08] flex items-center justify-center gap-1.5">
+                <div className="flex-1 min-w-0 max-w-md mx-auto h-4 sm:h-5 px-2 sm:px-2.5 rounded-md bg-[#060908] border border-white/[0.08] flex items-center justify-center gap-1.5">
                   <Globe className="w-2.5 h-2.5 text-[#20D65A] shrink-0" />
-                  <span className="text-[10px] font-mono text-[#A6B2AA] truncate">
+                  <span className="text-[9.5px] sm:text-[10px] font-mono text-[#A6B2AA] truncate">
                     {getDisplayAddress(project)}
                   </span>
                 </div>
@@ -240,8 +310,11 @@ function WebsitePcFrame({
                 </span>
               </div>
 
-              {/* PC Viewport: true 1280px desktop scale for real previews, crisp 1:1 for fallback states */}
-              <div className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#070A08]">
+              {/* PC Viewport: exact 1280px virtual desktop scaled to fit actual screen box */}
+              <div
+                ref={viewportRef}
+                className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#070A08]"
+              >
                 {isScaledPreview ? (
                   <div
                     style={{
@@ -265,7 +338,7 @@ function WebsitePcFrame({
             aria-hidden="true"
             className="relative flex items-start justify-center rounded-b-xl bg-gradient-to-b from-[#2A342E] via-[#1C231F] to-[#101512] border-x border-b border-white/15 shadow-[0_18px_36px_-10px_rgba(0,0,0,0.9)]"
             style={{
-              width: `${Math.round(monitorW * 1.07)}px`,
+              width: `${Math.min(boxSize.w, Math.round(monitorW * 1.07))}px`,
               maxWidth: '100%',
               height: `${PC_BASE_HEIGHT}px`,
             }}
@@ -273,6 +346,81 @@ function WebsitePcFrame({
             <span className="w-16 sm:w-24 h-1.5 rounded-b-md bg-[#090C0A]/90 border-x border-b border-white/10" />
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+const ANDROID_VIRTUAL_WIDTH = 390;
+
+function AndroidScaledViewport({
+  isScaledPreview,
+  children,
+}: {
+  isScaledPreview: boolean;
+  children: React.ReactNode;
+}) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [boxSize, setBoxSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const applySize = (nextW: number, nextH: number) => {
+      if (nextW > 0 && nextH > 0) {
+        setBoxSize((prev) =>
+          Math.abs(prev.w - nextW) < 0.25 && Math.abs(prev.h - nextH) < 0.25
+            ? prev
+            : { w: nextW, h: nextH }
+        );
+      }
+    };
+    const update = () => applySize(el.clientWidth, el.clientHeight);
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const cr = entries[0]?.contentRect;
+      if (cr && cr.width > 0 && cr.height > 0) {
+        applySize(cr.width, cr.height);
+      } else {
+        update();
+      }
+    });
+    ro.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  const ready = boxSize.w > 0 && boxSize.h > 0;
+  const scale = ready ? boxSize.w / ANDROID_VIRTUAL_WIDTH : 1;
+  const virtualHeight = ready ? boxSize.h / scale : 0;
+
+  return (
+    <div
+      ref={boxRef}
+      className="relative flex-1 min-h-0 w-full overflow-hidden bg-[#070A08]"
+    >
+      {isScaledPreview ? (
+        ready ? (
+          <div
+            style={{
+              width: `${ANDROID_VIRTUAL_WIDTH}px`,
+              height: `${virtualHeight}px`,
+              transform: `scale(${scale})`,
+              transformOrigin: 'top left',
+            }}
+          >
+            {children}
+          </div>
+        ) : null
+      ) : (
+        children
       )}
     </div>
   );
@@ -530,7 +678,7 @@ export function HomeFeedView({
                     <SandboxedPreviewFrame
                       previewUrl={hostedUrl!}
                       title={project.title}
-                      className="w-full h-full border-0 bg-white"
+                      className="block w-full h-full border-0 bg-white"
                     />
                   ) : (
                     <LocalImportedPreviewFrame project={project} />
@@ -597,12 +745,12 @@ export function HomeFeedView({
                   key={project.id}
                   className="relative w-full h-full shrink-0 snap-start snap-always overflow-hidden flex flex-col pt-11 bg-[radial-gradient(ellipse_at_top,_#112217_0%,_#080B09_55%,_#050706_100%)]"
                 >
-                  {/* Center Stage: PC Browser Frame for Websites, Android Phone Frame for Applications */}
+                  {/* Center Stage: mobile Websites stack dots / full-width 16:10 laptop (10px margins) / horizontal actions; Applications and desktop unchanged */}
                   <div
-                    className={`relative flex-1 min-h-0 w-full flex items-center justify-center ${
+                    className={`relative flex-1 min-h-0 w-full flex items-center justify-center sm:px-24 md:px-28 ${
                       isWebsite
-                        ? 'px-4 pt-3 pb-16 sm:px-20 md:px-24 sm:py-4'
-                        : 'px-12 sm:px-16 py-2 sm:py-3.5'
+                        ? 'flex-col sm:flex-row gap-4 sm:gap-0 px-[10px] py-3 sm:py-5'
+                        : 'pl-8 pr-[78px] py-3.5 sm:py-5'
                     }`}
                   >
                     {isWebsite ? (
@@ -614,7 +762,7 @@ export function HomeFeedView({
                       </WebsitePcFrame>
                     ) : (
                       <div
-                        className="relative h-full max-h-[680px] aspect-[9/19] max-w-[min(100%,340px)] flex flex-col rounded-[30px] sm:rounded-[34px] bg-[#131815] p-[6px] sm:p-[7px] ring-1 ring-white/15 shadow-[0_28px_70px_-16px_rgba(0,0,0,0.9),0_0_0_1px_rgba(32,214,90,0.08)]"
+                        className="relative h-full max-h-[650px] max-w-full aspect-[9/19] flex flex-col rounded-[28px] sm:rounded-[34px] bg-[#131815] p-[4px] sm:p-[6px] ring-1 ring-white/15 shadow-[0_24px_60px_-16px_rgba(0,0,0,0.9),0_0_0_1px_rgba(32,214,90,0.08)]"
                         aria-label={`Aperçu Android de ${project.title}`}
                       >
                         {/* Side hardware button accents */}
@@ -628,89 +776,95 @@ export function HomeFeedView({
                         />
 
                         {/* Inner Android screen */}
-                        <div className="relative flex-1 min-h-0 w-full rounded-[24px] sm:rounded-[27px] overflow-hidden bg-[#070A08] flex flex-col">
+                        <div className="relative flex-1 min-h-0 w-full rounded-[24px] sm:rounded-[28px] overflow-hidden bg-[#070A08] flex flex-col">
                           {/* Android punch-hole camera bezel strip */}
-                          <div className="shrink-0 h-5 bg-[#050706] flex items-center justify-center relative z-10 border-b border-white/[0.04]">
+                          <div className="shrink-0 h-4 sm:h-5 bg-[#050706] flex items-center justify-center relative z-10 border-b border-white/[0.04]">
                             <span
                               aria-hidden="true"
                               className="w-2.5 h-2.5 rounded-full bg-[#181E1B] ring-1 ring-white/10"
                             />
                           </div>
 
-                          {/* Real Project Screen Content — zero fake illustrative images */}
-                          <div className="relative flex-1 min-h-0 w-full bg-[#070A08]">
+                          {/* Real Project Screen Content — 390px virtual phone viewport scaled to fit frame */}
+                          <AndroidScaledViewport isScaledPreview={isInteractive && isVisible}>
                             {screenContent}
-                          </div>
+                          </AndroidScaledViewport>
 
                           {/* Android bottom gesture navigation pill (outside iframe) */}
-                          <div className="shrink-0 h-4 bg-[#050706] flex items-center justify-center border-t border-white/[0.04]">
+                          <div className="shrink-0 h-3 sm:h-4 bg-[#050706] flex items-center justify-center border-t border-white/[0.04]">
                             <span
                               aria-hidden="true"
-                              className="w-20 h-1 rounded-full bg-white/30"
+                              className="w-16 sm:w-20 h-1 rounded-full bg-white/30"
                             />
                           </div>
                         </div>
                       </div>
                     )}
 
-                    {/* Floating Action Controls — never blocks the PC or Android screen */}
+                    {/* Action buttons: horizontal centered below frame (16px gap) on mobile Sites web; right vertical column otherwise */}
                     <div
-                      className={`absolute z-10 flex items-center ${
+                      className={
                         isWebsite
-                          ? 'bottom-2 left-1/2 -translate-x-1/2 flex-row gap-6 sm:flex-col sm:gap-3.5 sm:left-auto sm:translate-x-0 sm:right-5 sm:bottom-6'
-                          : 'right-2.5 sm:right-5 bottom-4 sm:bottom-6 flex-col gap-3.5'
-                      }`}
+                          ? 'z-20 flex flex-row sm:flex-col items-center justify-center gap-4 shrink-0 sm:absolute sm:right-6 sm:top-1/2 sm:-translate-y-1/2'
+                          : 'absolute right-2 sm:right-6 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-3 sm:gap-4 w-[62px] sm:w-auto'
+                      }
+                      role="toolbar"
+                      aria-label="Actions du projet"
                     >
                       <button
+                        type="button"
                         onClick={() => onToggleLike(project.id)}
                         className="flex flex-col items-center gap-1 group"
                         aria-label={liked ? 'Retirer le like' : 'Aimer le projet'}
                       >
-                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors">
+                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors shadow-[0_6px_18px_-6px_rgba(0,0,0,0.8)]">
                           <Heart
                             className={`w-4.5 h-4.5 sm:w-5 sm:h-5 transition-transform active:scale-90 ${
                               liked ? 'fill-[#20D65A] text-[#20D65A]' : 'text-white'
                             }`}
                           />
                         </span>
-                        <span className="text-[10.5px] font-semibold text-white tabular-nums drop-shadow">
+                        <span className="text-[10.5px] sm:text-[11px] font-semibold text-white tabular-nums leading-tight">
                           {formatCompactNumber(likesCount)}
                         </span>
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => onOpenDetail(project, 'code')}
                         className="flex flex-col items-center gap-1 group"
                         aria-label="Voir le code"
                       >
-                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors">
+                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors shadow-[0_6px_18px_-6px_rgba(0,0,0,0.8)]">
                           <Code2 className="w-4.5 h-4.5 sm:w-5 sm:h-5 text-white" />
                         </span>
-                        <span className="text-[10.5px] font-medium text-[#E4ECE6] drop-shadow">
+                        <span className="text-[10.5px] sm:text-[11px] font-medium text-[#E4ECE6] leading-tight">
                           Code
                         </span>
                       </button>
 
                       <button
+                        type="button"
                         onClick={() => onOpenDetail(project, 'description')}
                         className="flex flex-col items-center gap-1 group"
                         aria-label="Voir la description"
                       >
-                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors">
+                        <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-[#101613]/90 backdrop-blur-md border border-white/15 flex items-center justify-center group-hover:border-[#20D65A] transition-colors shadow-[0_6px_18px_-6px_rgba(0,0,0,0.8)]">
                           <FileText className="w-4.5 h-4.5 sm:w-5 sm:h-5 text-white" />
                         </span>
-                        <span className="text-[10.5px] font-medium text-[#E4ECE6] drop-shadow">
+                        <span className="text-[10px] sm:text-[11px] font-medium text-[#E4ECE6] leading-tight tracking-tight sm:tracking-normal">
                           Description
                         </span>
                       </button>
                     </div>
                   </div>
 
-                  {/* Bottom Title + Primary CTA bar — cleanly below the Android mockup */}
-                  <div className="shrink-0 bg-[#080A09]/95 border-t border-[#1A231E] px-4 sm:px-6 py-3 flex items-center justify-between gap-3">
+                  {/* Bottom Title + Primary CTA bar */}
+                  <div className="shrink-0 bg-[#080A09]/95 border-t border-[#1A231E] px-4 sm:px-6 py-3 sm:py-3.5 flex items-center justify-between gap-3">
                     <button
+                      type="button"
                       onClick={() => onOpenDetail(project, 'description')}
-                      className="text-left min-w-0 flex-1"
+                      className="text-left min-w-0 flex-1 pr-1"
                     >
                       <h1 className="font-display font-bold text-base sm:text-xl text-white truncate">
                         {project.title}
@@ -720,6 +874,7 @@ export function HomeFeedView({
                       </p>
                     </button>
                     <button
+                      type="button"
                       onClick={() =>
                         project.hasDemo
                           ? onOpenDemo(project)
@@ -728,7 +883,7 @@ export function HomeFeedView({
                       className="inline-flex items-center gap-1.5 sm:gap-2 px-4 sm:px-5 py-2.5 rounded-xl bg-[#20D65A] hover:bg-[#27E564] text-[#080A09] text-xs sm:text-sm font-bold transition-colors shrink-0 whitespace-nowrap shadow-[0_8px_24px_-6px_rgba(32,214,90,0.45)]"
                     >
                       {project.hasDemo ? 'Tester le projet' : 'Découvrir'}
-                      <ArrowRight className="w-4 h-4" />
+                      <ArrowRight className="w-4 h-4 shrink-0" />
                     </button>
                   </div>
                 </section>
@@ -736,37 +891,24 @@ export function HomeFeedView({
             })}
           </div>
 
-          {/* Subtle vertical pagination dots & desktop up/down controls */}
+          {/* Left-side vertical navigation arrows (desktop only; pagination dots hidden for both tabs) */}
           {filtered.length > 1 && (
-            <div className="absolute left-2.5 sm:left-5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-2.5">
+            <div className="hidden sm:flex absolute left-5 top-1/2 -translate-y-1/2 z-20 flex-col items-center gap-2">
               <button
+                type="button"
                 onClick={() => scrollToSlide(currentIndex - 1)}
                 disabled={currentIndex === 0}
-                className="hidden sm:flex w-8 h-8 rounded-full bg-black/55 backdrop-blur-md border border-white/10 items-center justify-center text-white hover:border-[#20D65A] disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                className="flex w-9 h-9 rounded-full bg-black/55 backdrop-blur-md border border-white/10 items-center justify-center text-white hover:border-[#20D65A] disabled:opacity-30 disabled:pointer-events-none transition-colors"
                 aria-label="Projet précédent"
               >
                 <ChevronUp className="w-4 h-4" />
               </button>
 
-              <div className="flex flex-col items-center gap-1.5 px-1.5 py-2 rounded-full bg-black/50 backdrop-blur-md border border-white/10">
-                {filtered.map((item, idx) => (
-                  <button
-                    key={item.id}
-                    onClick={() => scrollToSlide(idx)}
-                    className={`w-1.5 rounded-full transition-all ${
-                      idx === currentIndex
-                        ? 'h-5 bg-[#20D65A]'
-                        : 'h-1.5 bg-white/35 hover:bg-white/65'
-                    }`}
-                    aria-label={`Voir ${item.title}`}
-                  />
-                ))}
-              </div>
-
               <button
+                type="button"
                 onClick={() => scrollToSlide(currentIndex + 1)}
                 disabled={currentIndex === filtered.length - 1}
-                className="hidden sm:flex w-8 h-8 rounded-full bg-black/55 backdrop-blur-md border border-white/10 items-center justify-center text-white hover:border-[#20D65A] disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                className="flex w-9 h-9 rounded-full bg-black/55 backdrop-blur-md border border-white/10 items-center justify-center text-white hover:border-[#20D65A] disabled:opacity-30 disabled:pointer-events-none transition-colors"
                 aria-label="Projet suivant"
               >
                 <ChevronDown className="w-4 h-4" />
