@@ -1117,7 +1117,9 @@ export async function downloadStorageObject(
       }
       if (res.status !== 404) {
         const parsed = await parseSupabaseError(res, 'storage', bucket);
-        console.error(`[djassa-storage] GET ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
+        if (parsed.code !== 'object_not_found') {
+          console.error(`[djassa-storage] GET ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
+        }
       }
       return null;
     } catch (err) {
@@ -1265,7 +1267,9 @@ export async function createSignedStorageUrl(
     });
     if (!res.ok) {
       const parsed = await parseSupabaseError(res, 'storage', bucket);
-      console.error(`[djassa-storage] sign-download ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
+      if (res.status !== 404 && parsed.code !== 'object_not_found') {
+        console.error(`[djassa-storage] sign-download ${bucket}/${key} failed (${res.status} ${parsed.code}): ${parsed.message}`);
+      }
       return null;
     }
     const json = (await res.json().catch(() => null)) as { signedURL?: string } | null;
