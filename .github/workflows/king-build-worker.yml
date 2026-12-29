@@ -1,12 +1,12 @@
-name: KING 2.0 Build Worker
+name: KING YVAN Build Worker
 
-# Déclenchement STRICTEMENT à la demande depuis le backend Vercel KING 2.0.
-# Ne jamais ajouter de déclencheur push ou pull_request sur ce workflow.
+# On-demand dispatch strictly from the KING YVAN / KING 2.0 Vercel backend.
+# Never add push or pull_request triggers to this workflow.
 on:
   workflow_dispatch:
     inputs:
       build_id:
-        description: 'Identifiant unique du build KING 2.0'
+        description: 'Identifiant unique du build KING YVAN'
         required: true
         type: string
       project_id:
@@ -27,7 +27,7 @@ on:
         default: ''
         type: string
       callback_base_url:
-        description: 'URL HTTPS publique de KING 2.0 pour le téléchargement et le callback'
+        description: 'URL HTTPS publique de KING YVAN pour le téléchargement et le callback'
         required: true
         type: string
       allow_static:
@@ -41,88 +41,393 @@ on:
         default: ''
         type: string
 
-# Limite les exécutions simultanées pour préserver le quota gratuit GitHub Actions.
+# Prevent concurrent runs for the same build_id.
 concurrency:
   group: king-build-${{ inputs.build_id }}
   cancel-in-progress: false
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   # ---------------------------------------------------------------------------
-  # JOB 1 (de confiance) : télécharge uniquement l'archive source depuis KING 2.0
-  # Aucun code du ZIP n'est exécuté ici.
+  # JOB 1 (TRUSTED): fetches the ZIP archive from KING YVAN API (<= 4 MiB or
+  # signed redirect) or directly from private Vercel Blob when Vercel signals
+  # blob_direct_required (HTTP 413 for archives > 4 MiB).
+  # No code from the imported ZIP is extracted or executed here.
   # ---------------------------------------------------------------------------
   fetch_archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     permissions:
       contents: read
     steps:
-      - name: Récupération sécurisée de l’archive ZIP
+      - name: Request archive from KING YVAN API
+        id: fetch
         env:
           BUILD_ID: ${{ inputs.build_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          BUILD_VERSION: ${{ inputs.version }}
           CALLBACK_BASE_URL: ${{ inputs.callback_base_url }}
-          ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           BUILD_WORKER_TOKEN: ${{ secrets.BUILD_WORKER_TOKEN }}
         run: |
           set -euo pipefail
+          mkdir -p /tmp/king-fetch/input /tmp/king-fetch/output
+
+          write_failure_result() {
+            local err_code="$1"
+            local err_origin="$2"
+            local err_msg="$3"
+            if [[ "$BUILD_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]] && [[ "$PROJECT_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]] && [[ "$BUILD_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+              ERR_CODE="$err_code" ERR_ORIGIN="$err_origin" ERR_MSG="$err_msg" python3 - <<'PYEOF'
+          import datetime, json, os, re
+
+          msg = os.environ.get("ERR_MSG", "Erreur lors du téléchargement de l'archive.")
+          msg = re.sub(r"vercel_blob_rw_[A-Za-z0-9_-]+", "[REDACTED_BLOB_TOKEN]", msg)
+          msg = re.sub(r"Bearer\s+\S+", "Bearer [REDACTED]", msg, flags=re.IGNORECASE)
+          msg = msg[:1800]
+
+          now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+          payload = {
+              "buildId": os.environ["BUILD_ID"],
+              "projectId": os.environ["PROJECT_ID"],
+              "version": int(os.environ["BUILD_VERSION"]),
+              "buildStatus": "failed",
+              "errorCode": os.environ.get("ERR_CODE", "storage_error"),
+              "errorOrigin": os.environ.get("ERR_ORIGIN", "storage"),
+              "errorMessage": msg,
+              "logs": [{"ts": now, "stage": "storage", "level": "error", "message": msg[:1000]}],
+              "finishedAt": now,
+          }
+          with open("/tmp/king-fetch/output/result.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          PYEOF
+              echo "has_failure_result=true" >> "$GITHUB_OUTPUT"
+            fi
+          }
+
+          echo "need_blob_direct=false" >> "$GITHUB_OUTPUT"
+          echo "blob_storage_key=" >> "$GITHUB_OUTPUT"
+
           if [[ ! "$BUILD_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
-            echo "::error::Identifiant de build invalide."
+            echo "::error::Identifiant build_id invalide."
+            exit 1
+          fi
+          if [[ ! "$PROJECT_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]]; then
+            echo "::error::Identifiant project_id invalide."
+            exit 1
+          fi
+          if [[ ! "$BUILD_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Paramètre version invalide."
             exit 1
           fi
           if [[ ! "$CALLBACK_BASE_URL" =~ ^https:// ]]; then
-            echo "::error::CALLBACK_BASE_URL doit être en HTTPS."
+            echo "::error::CALLBACK_BASE_URL doit commencer par https://."
+            write_failure_result "server_error" "worker" "URL de callback HTTPS invalide ou absente."
             exit 1
           fi
-          if [[ ${#BUILD_WORKER_TOKEN} -lt 16 ]]; then
-            echo "::error::Secret BUILD_WORKER_TOKEN manquant ou trop court."
+          if [[ -z "${BUILD_WORKER_TOKEN:-}" || ${#BUILD_WORKER_TOKEN} -lt 16 ]]; then
+            echo "::error::Secret GitHub BUILD_WORKER_TOKEN manquant ou trop court (< 16 caractères)."
+            write_failure_result "server_error" "worker" "Secret GitHub BUILD_WORKER_TOKEN manquant ou trop court."
             exit 1
+          fi
+          if [[ "$BUILD_WORKER_TOKEN" =~ [[:space:]] ]]; then
+            echo "::warning::BUILD_WORKER_TOKEN contient des espaces ou retours à la ligne."
           fi
 
           BASE="${CALLBACK_BASE_URL%/}"
           ARCHIVE_URL="${BASE}/api/internal/builds/${BUILD_ID}/archive"
           CALLBACK_URL="${BASE}/api/internal/builds/${BUILD_ID}/callback"
 
-          # Informe KING 2.0 que le runner a pris le relais
-          curl -fsS -X POST "$CALLBACK_URL" \
+          EXTRACTING_PAYLOAD=$(GITHUB_RUN_ID="$GITHUB_RUN_ID" BUILD_PROJECT_ID="$PROJECT_ID" BUILD_VER="$BUILD_VERSION" python3 - <<'PYEOF'
+          import json, os
+          print(json.dumps({
+              "buildStatus": "extracting",
+              "projectId": os.environ.get("BUILD_PROJECT_ID", ""),
+              "version": int(os.environ.get("BUILD_VER", "1")),
+              "githubRunId": os.environ.get("GITHUB_RUN_ID", ""),
+          }))
+          PYEOF
+          )
+
+          CB_EXIT=0
+          CB_CODE=$(curl -sS --proto '=https' --max-time 20 -X POST "$CALLBACK_URL" \
             -H "Authorization: Bearer ${BUILD_WORKER_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "{\"buildStatus\":\"extracting\",\"githubRunId\":\"${GITHUB_RUN_ID}\"}" >/dev/null || true
+            -o /dev/null \
+            -w '%{http_code}' \
+            -d "$EXTRACTING_PAYLOAD") || CB_EXIT=$?
+          if [[ "$CB_EXIT" -ne 0 || ! "$CB_CODE" =~ ^2[0-9]{2}$ ]]; then
+            echo "::warning::Notification 'extracting' non confirmée (curl=${CB_EXIT}, HTTP=${CB_CODE:-000})."
+          fi
 
-          mkdir -p .king-work/input
-          curl -fsSL --max-time 180 \
-            -H "Authorization: Bearer ${BUILD_WORKER_TOKEN}" \
-            -o .king-work/input/archive.zip \
-            "$ARCHIVE_URL"
+          MAX_ATTEMPTS=3
+          HTTP_CODE="000"
+          CURL_EXIT=0
+          for ATTEMPT in 1 2 3; do
+            rm -f /tmp/king-fetch/input/archive.tmp
+            CURL_EXIT=0
+            HTTP_CODE=$(curl -sS --proto '=https' --proto-redir '=https' -L --max-time 180 \
+              -H "Authorization: Bearer ${BUILD_WORKER_TOKEN}" \
+              -o /tmp/king-fetch/input/archive.tmp \
+              -w '%{http_code}' \
+              "$ARCHIVE_URL") || CURL_EXIT=$?
 
-          FILE_SIZE=$(wc -c < .king-work/input/archive.zip | tr -d ' ')
+            if [[ "$CURL_EXIT" -eq 0 && ( "$HTTP_CODE" == "200" || "$HTTP_CODE" == "413" ) ]]; then
+              break
+            fi
+
+            # Retry only on transient network or 502/503/504 errors.
+            if [[ "$ATTEMPT" -lt "$MAX_ATTEMPTS" && ( "$CURL_EXIT" -ne 0 || "$HTTP_CODE" == "000" || "$HTTP_CODE" == "502" || "$HTTP_CODE" == "503" || "$HTTP_CODE" == "504" ) ]]; then
+              echo "::warning::Tentative ${ATTEMPT}/${MAX_ATTEMPTS} de téléchargement échouée (curl=${CURL_EXIT}, HTTP=${HTTP_CODE}). Nouvel essai..."
+              sleep 3
+              continue
+            fi
+            break
+          done
+
+          if [[ "$CURL_EXIT" -eq 0 && "$HTTP_CODE" == "413" && -f /tmp/king-fetch/input/archive.tmp ]]; then
+            BLOB_KEY=$(python3 - <<'PYEOF'
+          import json, re
+          try:
+              with open("/tmp/king-fetch/input/archive.tmp", "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              if data.get("errorCode") == "blob_direct_required":
+                  key = str(data.get("archiveStorageKey") or "").strip()
+                  if re.fullmatch(r"queue-archives/[a-zA-Z0-9_-]{3,80}\.zip", key):
+                      print(key)
+          except Exception:
+              pass
+          PYEOF
+            )
+            if [[ -n "$BLOB_KEY" ]]; then
+              echo "Archive > 4 Mo : bascule sécurisée vers le téléchargement direct depuis Vercel Blob privé."
+              echo "need_blob_direct=true" >> "$GITHUB_OUTPUT"
+              echo "blob_storage_key=${BLOB_KEY}" >> "$GITHUB_OUTPUT"
+              rm -f /tmp/king-fetch/input/archive.tmp
+              exit 0
+            fi
+          fi
+
+          if [[ "$CURL_EXIT" -ne 0 || "$HTTP_CODE" != "200" ]]; then
+            ERR_DETAIL=""
+            if [[ -f /tmp/king-fetch/input/archive.tmp ]]; then
+              ERR_DETAIL=$(head -c 500 /tmp/king-fetch/input/archive.tmp | tr '\r\n' ' ' | sed -E 's/vercel_blob_rw_[A-Za-z0-9_-]+/[REDACTED_BLOB_TOKEN]/g; s/Bearer[[:space:]]+[^[:space:]"]+/[REDACTED]/gi')
+            fi
+            if [[ "$HTTP_CODE" == "401" ]]; then
+              MSG="Accès refusé lors du téléchargement de l'archive (HTTP 401) : vérifiez que le secret GitHub BUILD_WORKER_TOKEN est identique à celui de Vercel."
+            elif [[ "$HTTP_CODE" == "404" ]]; then
+              MSG="Archive source introuvable sur KING YVAN (HTTP 404). ${ERR_DETAIL}"
+            elif [[ "$HTTP_CODE" == "503" ]]; then
+              MSG="Worker backend non configuré sur Vercel (HTTP 503). ${ERR_DETAIL}"
+            else
+              MSG="Échec du téléchargement de l'archive ZIP (curl=${CURL_EXIT}, HTTP=${HTTP_CODE}). ${ERR_DETAIL}"
+            fi
+            echo "::error::${MSG}"
+            write_failure_result "storage_error" "storage" "$MSG"
+            rm -f /tmp/king-fetch/input/archive.tmp
+            exit 1
+          fi
+
+          mv /tmp/king-fetch/input/archive.tmp /tmp/king-fetch/input/archive.zip
+
+      - name: Checkout trusted Blob downloader
+        if: steps.fetch.outputs.need_blob_direct == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22 for private Vercel Blob download
+        if: steps.fetch.outputs.need_blob_direct == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun for private Vercel Blob download
+        if: steps.fetch.outputs.need_blob_direct == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install trusted downloader dependencies without lifecycle scripts
+        if: steps.fetch.outputs.need_blob_direct == 'true'
+        run: |
+          set -euo pipefail
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile --ignore-scripts
+          elif [ -f package-lock.json ]; then
+            npm ci --ignore-scripts
+          else
+            npm install --no-audit --no-fund --ignore-scripts
+          fi
+
+      - name: Download large archive (> 4 MiB) directly from private Vercel Blob
+        id: fetch_blob
+        if: steps.fetch.outputs.need_blob_direct == 'true'
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          BUILD_VERSION: ${{ inputs.version }}
+          BLOB_STORAGE_KEY: ${{ steps.fetch.outputs.blob_storage_key }}
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_STORE_ID: ${{ secrets.BLOB_STORE_ID }}
+          VERCEL_BLOB_STORE_NAME: king-project-storage
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/king-fetch/input /tmp/king-fetch/output
+          if [[ ! "$BLOB_STORAGE_KEY" =~ ^queue-archives/[a-zA-Z0-9_-]{3,80}\.zip$ ]]; then
+            echo "::error::Clé Vercel Blob invalide reçue pour le téléchargement direct."
+            echo "has_failure_result=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          npx --no-install tsx -e "
+            import fs from 'node:fs';
+            import { downloadBlobObjectDetailed, redactBlobText } from './server/blobStorage.ts';
+            async function run() {
+              const key = process.env.BLOB_STORAGE_KEY || '';
+              const res = await downloadBlobObjectDetailed('archives', key);
+              if (!res.ok) {
+                const msg = redactBlobText(res.error.message || 'Accès refusé à Vercel Blob privé.');
+                const now = new Date().toISOString();
+                fs.writeFileSync('/tmp/king-fetch/output/result.json', JSON.stringify({
+                  buildId: process.env.BUILD_ID,
+                  projectId: process.env.PROJECT_ID,
+                  version: Number(process.env.BUILD_VERSION || '1'),
+                  buildStatus: 'failed',
+                  errorCode: 'storage_error',
+                  errorOrigin: 'storage',
+                  errorMessage: msg.slice(0, 1800),
+                  logs: [{ ts: now, stage: 'storage', level: 'error', message: msg.slice(0, 1000) }],
+                  finishedAt: now,
+                }, null, 2), 'utf8');
+                console.error('::error::' + msg);
+                process.exit(1);
+              }
+              fs.writeFileSync('/tmp/king-fetch/input/archive.zip', res.buffer);
+              console.log('Archive téléchargée depuis Vercel Blob privé (' + res.buffer.length + ' octets).');
+            }
+            run().catch((err) => {
+              const msg = redactBlobText(err instanceof Error ? err.message : 'Erreur Vercel Blob.');
+              const now = new Date().toISOString();
+              fs.writeFileSync('/tmp/king-fetch/output/result.json', JSON.stringify({
+                buildId: process.env.BUILD_ID,
+                projectId: process.env.PROJECT_ID,
+                version: Number(process.env.BUILD_VERSION || '1'),
+                buildStatus: 'failed',
+                errorCode: 'storage_error',
+                errorOrigin: 'storage',
+                errorMessage: msg.slice(0, 1800),
+                logs: [{ ts: now, stage: 'storage', level: 'error', message: msg.slice(0, 1000) }],
+                finishedAt: now,
+              }, null, 2), 'utf8');
+              console.error('::error::' + msg);
+              process.exit(1);
+            });
+          " || {
+            echo "has_failure_result=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+      - name: Verify downloaded ZIP integrity, size, and SHA-256
+        id: verify_zip
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          PROJECT_ID: ${{ inputs.project_id }}
+          BUILD_VERSION: ${{ inputs.version }}
+          ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/king-fetch/output
+
+          write_zip_failure() {
+            local err_msg="$1"
+            ERR_MSG="$err_msg" python3 - <<'PYEOF'
+          import datetime, json, os
+          msg = os.environ.get("ERR_MSG", "Archive ZIP invalide.")[:1800]
+          now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+          payload = {
+              "buildId": os.environ["BUILD_ID"],
+              "projectId": os.environ["PROJECT_ID"],
+              "version": int(os.environ["BUILD_VERSION"]),
+              "buildStatus": "failed",
+              "errorCode": "invalid_archive",
+              "errorOrigin": "archive",
+              "errorMessage": msg,
+              "logs": [{"ts": now, "stage": "validate", "level": "error", "message": msg[:1000]}],
+              "finishedAt": now,
+          }
+          with open("/tmp/king-fetch/output/result.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          PYEOF
+            echo "has_failure_result=true" >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ ! -f /tmp/king-fetch/input/archive.zip ]]; then
+            MSG="Archive ZIP absente après téléchargement."
+            echo "::error::${MSG}"
+            write_zip_failure "$MSG"
+            exit 1
+          fi
+
+          FILE_SIZE=$(wc -c < /tmp/king-fetch/input/archive.zip | tr -d ' ')
           MAX_BYTES=$((65 * 1024 * 1024))
           if [[ "$FILE_SIZE" -le 0 || "$FILE_SIZE" -gt "$MAX_BYTES" ]]; then
-            echo "::error::Taille d'archive invalide (${FILE_SIZE} octets)."
+            MSG="Taille d'archive ZIP invalide (${FILE_SIZE} octets, maximum ${MAX_BYTES} octets)."
+            echo "::error::${MSG}"
+            write_zip_failure "$MSG"
+            exit 1
+          fi
+
+          ZIP_MAGIC=$(od -An -tx1 -N4 /tmp/king-fetch/input/archive.zip | tr -d ' \n')
+          if [[ "$ZIP_MAGIC" != "504b0304" && "$ZIP_MAGIC" != "504b0506" && "$ZIP_MAGIC" != "504b0708" ]]; then
+            MSG="Le fichier téléchargé n'est pas une archive ZIP valide (signature=${ZIP_MAGIC})."
+            echo "::error::${MSG}"
+            write_zip_failure "$MSG"
             exit 1
           fi
 
           if [[ "$ARCHIVE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
-            ACTUAL_SHA=$(sha256sum .king-work/input/archive.zip | awk '{print tolower($1)}')
-            EXPECTED_SHA=$(echo "$ARCHIVE_SHA256" | tr '[:upper:]' '[:lower:]')
+            ACTUAL_SHA=$(sha256sum /tmp/king-fetch/input/archive.zip | awk '{print tolower($1)}')
+            EXPECTED_SHA=$(printf '%s' "$ARCHIVE_SHA256" | tr '[:upper:]' '[:lower:]')
             if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-              echo "::error::Empreinte SHA-256 non conforme."
+              MSG="Empreinte SHA-256 non conforme après téléchargement de l'archive."
+              echo "::error::${MSG}"
+              write_zip_failure "$MSG"
               exit 1
             fi
           fi
 
-      - name: Transmettre l’archive au job de compilation isolé
+          echo "Archive ZIP vérifiée et prête pour la compilation isolée (${FILE_SIZE} octets)."
+
+      - name: Upload verified archive for isolated build job
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: king-archive-${{ inputs.build_id }}
-          path: .king-work/input/archive.zip
+          path: /tmp/king-fetch/input/archive.zip
           retention-days: 1
           if-no-files-found: error
 
+      - name: Upload fetch failure details for callback job
+        if: failure() && (steps.fetch.outputs.has_failure_result == 'true' || steps.fetch_blob.outputs.has_failure_result == 'true' || steps.verify_zip.outputs.has_failure_result == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: king-output-${{ inputs.build_id }}
+          path: /tmp/king-fetch/output/result.json
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Clean up temporary fetch files
+        if: always()
+        run: rm -rf /tmp/king-fetch
+
   # ---------------------------------------------------------------------------
-  # JOB 2 (NON FIABLE) : exécute npm/bun/build du ZIP importé
-  # ZÉRO secret de production, ZÉRO BLOB_READ_WRITE_TOKEN, ZÉRO BUILD_WORKER_TOKEN
+  # JOB 2 (UNTRUSTED): runs npm/bun/vite build on imported ZIP code.
+  # ZERO production secrets, ZERO BLOB_READ_WRITE_TOKEN, ZERO BUILD_WORKER_TOKEN.
   # ---------------------------------------------------------------------------
   build_untrusted:
     needs: fetch_archive
@@ -131,7 +436,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout du moteur de compilation KING 2.0
+      - name: Checkout KING YVAN build engine
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -146,8 +451,9 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Installer uniquement les outils nécessaires au worker
+      - name: Install build worker dependencies without lifecycle scripts
         run: |
+          set -euo pipefail
           if [ -f bun.lock ] || [ -f bun.lockb ]; then
             bun install --frozen-lockfile --ignore-scripts
           elif [ -f package-lock.json ]; then
@@ -156,13 +462,13 @@ jobs:
             npm install --no-audit --no-fund --ignore-scripts
           fi
 
-      - name: Télécharger l’archive ZIP éphémère
+      - name: Download ephemeral ZIP archive
         uses: actions/download-artifact@v4
         with:
           name: king-archive-${{ inputs.build_id }}
           path: /tmp/king-input
 
-      - name: Compiler le projet dans l’environnement isolé
+      - name: Compile project in isolated environment
         env:
           BUILD_ID: ${{ inputs.build_id }}
           PROJECT_ID: ${{ inputs.project_id }}
@@ -173,8 +479,13 @@ jobs:
           ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
           NODE_OPTIONS: --max-old-space-size=2048
         run: |
+          set -euo pipefail
+          if [ ! -f /tmp/king-input/archive.zip ]; then
+            echo "::error::Archive ZIP introuvable dans /tmp/king-input/archive.zip."
+            exit 1
+          fi
           mkdir -p /tmp/king-output
-          bunx tsx scripts/github-build-worker.ts \
+          npx --no-install tsx scripts/github-build-worker.ts \
             --build-id "$BUILD_ID" \
             --project-id "$PROJECT_ID" \
             --version "$BUILD_VERSION" \
@@ -185,7 +496,7 @@ jobs:
             --archive /tmp/king-input/archive.zip \
             --output-dir /tmp/king-output
 
-      - name: Téléverser le résultat de compilation éphémère
+      - name: Upload ephemeral build output
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -194,14 +505,14 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
 
-      - name: Nettoyer les fichiers temporaires du runner
+      - name: Clean up temporary runner files
         if: always()
         run: rm -rf /tmp/king-input /tmp/king-output
 
   # ---------------------------------------------------------------------------
-  # JOB 3 (de confiance) : valide les artefacts, envoie vers Vercel Blob privé
-  # et transmet le résultat final au backend KING 2.0.
-  # Aucun code du ZIP n'est exécuté ici.
+  # JOB 3 (TRUSTED): validates build artifacts, uploads to private Vercel Blob,
+  # and posts the final status callback to KING YVAN.
+  # No code from the imported ZIP is executed here.
   # ---------------------------------------------------------------------------
   publish_trusted:
     needs: [fetch_archive, build_untrusted]
@@ -212,7 +523,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - name: Checkout du script de publication de confiance
+      - name: Checkout trusted publisher script
         uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -227,8 +538,9 @@ jobs:
         with:
           bun-version: latest
 
-      - name: Installer les dépendances du script de publication
+      - name: Install publisher dependencies without lifecycle scripts
         run: |
+          set -euo pipefail
           if [ -f bun.lock ] || [ -f bun.lockb ]; then
             bun install --frozen-lockfile --ignore-scripts
           elif [ -f package-lock.json ]; then
@@ -237,47 +549,92 @@ jobs:
             npm install --no-audit --no-fund --ignore-scripts
           fi
 
-      - name: Télécharger le résultat de compilation éphémère
+      - name: Download ephemeral build output
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: king-output-${{ inputs.build_id }}
           path: /tmp/king-publish-input
 
-      - name: Valider, envoyer vers Vercel Blob privé et notifier KING 2.0
+      - name: Validate artifacts, upload to private Vercel Blob, and notify KING YVAN
         env:
           BUILD_ID: ${{ inputs.build_id }}
           PROJECT_ID: ${{ inputs.project_id }}
           BUILD_VERSION: ${{ inputs.version }}
           CALLBACK_BASE_URL: ${{ inputs.callback_base_url }}
+          FETCH_JOB_RESULT: ${{ needs.fetch_archive.result }}
           BUILD_JOB_RESULT: ${{ needs.build_untrusted.result }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
           BLOB_STORE_ID: ${{ secrets.BLOB_STORE_ID }}
+          VERCEL_BLOB_STORE_NAME: king-project-storage
           BUILD_WORKER_TOKEN: ${{ secrets.BUILD_WORKER_TOKEN }}
         run: |
           set -euo pipefail
-          # Vérification préalable sécurisée (n'affiche jamais le token)
+          mkdir -p /tmp/king-publish-input
+
+          # Redacted secret preflight (never prints any secret value).
+          if [ -z "${BUILD_WORKER_TOKEN:-}" ] || [ ${#BUILD_WORKER_TOKEN} -lt 16 ]; then
+            echo "::error::Secret GitHub BUILD_WORKER_TOKEN manquant ou trop court (< 16 caractères)."
+            exit 1
+          fi
+          if [[ ! "$CALLBACK_BASE_URL" =~ ^https:// ]]; then
+            echo "::error::CALLBACK_BASE_URL doit commencer par https://."
+            exit 1
+          fi
+
           if [ -z "${BLOB_READ_WRITE_TOKEN:-}" ]; then
             echo "::warning::Secret GitHub BLOB_READ_WRITE_TOKEN vide ou absent."
           else
-            if [[ ! "$BLOB_READ_WRITE_TOKEN" =~ ^vercel_blob_rw_[a-zA-Z0-9]+_[a-zA-Z0-9_-]{10,}$ ]]; then
-              echo "::warning::Format BLOB_READ_WRITE_TOKEN invalide (vérifiez absence de guillemets/espaces et préfixe vercel_blob_rw_)."
+            CLEAN_BLOB_TOKEN=$(printf '%s' "$BLOB_READ_WRITE_TOKEN" | sed -E "s/^[[:space:]\"']+//; s/[[:space:]\"']+$//")
+            if [[ "$BLOB_READ_WRITE_TOKEN" != "$CLEAN_BLOB_TOKEN" ]]; then
+              echo "::warning::BLOB_READ_WRITE_TOKEN contient des espaces ou guillemets en bordure."
+            fi
+            if [[ ! "$CLEAN_BLOB_TOKEN" =~ ^vercel_blob_rw_[a-zA-Z0-9]+_[a-zA-Z0-9_-]{10,}$ ]]; then
+              echo "::warning::Format BLOB_READ_WRITE_TOKEN invalide (préfixe vercel_blob_rw_<storeId>_<secret> requis)."
             else
-              TOKEN_STORE_ID=$(echo "$BLOB_READ_WRITE_TOKEN" | cut -d'_' -f4)
+              TOKEN_STORE_ID=$(printf '%s' "$CLEAN_BLOB_TOKEN" | cut -d'_' -f4)
               echo "Diagnostic Vercel Blob : format token valide, storeId=${TOKEN_STORE_ID}."
               if [ -n "${BLOB_STORE_ID:-}" ]; then
-                NORM_STORE_ID="${BLOB_STORE_ID#store_}"
+                CLEAN_STORE_ID=$(printf '%s' "$BLOB_STORE_ID" | sed -E "s/^[[:space:]\"']+//; s/[[:space:]\"']+$//")
+                NORM_STORE_ID="${CLEAN_STORE_ID#store_}"
                 if [ "$TOKEN_STORE_ID" != "$NORM_STORE_ID" ]; then
                   echo "::warning::Incohérence : BLOB_READ_WRITE_TOKEN (${TOKEN_STORE_ID}) != BLOB_STORE_ID (${NORM_STORE_ID})."
                 else
                   echo "Diagnostic Vercel Blob : correspondance BLOB_STORE_ID vérifiée."
                 fi
+              else
+                echo "::warning::Secret GitHub BLOB_STORE_ID absent (recommandé pour vérifier la correspondance avec king-project-storage)."
               fi
             fi
           fi
-          mkdir -p /tmp/king-publish-input
-          bunx tsx scripts/github-publish-result.ts \
+
+          # Provide a clear fallback result.json if fetch_archive failed before creating one.
+          if [ ! -f /tmp/king-publish-input/result.json ] && [ "$FETCH_JOB_RESULT" != "success" ]; then
+            if [[ "$BUILD_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]] && [[ "$PROJECT_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]] && [[ "$BUILD_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+              python3 - <<'PYEOF'
+          import datetime, json, os
+          fetch_res = os.environ.get("FETCH_JOB_RESULT", "unknown")
+          msg = f"Le téléchargement de l'archive ZIP a échoué dans fetch_archive (statut : {fetch_res})."
+          now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+          payload = {
+              "buildId": os.environ["BUILD_ID"],
+              "projectId": os.environ["PROJECT_ID"],
+              "version": int(os.environ["BUILD_VERSION"]),
+              "buildStatus": "failed",
+              "errorCode": "storage_error",
+              "errorOrigin": "storage",
+              "errorMessage": msg,
+              "logs": [{"ts": now, "stage": "storage", "level": "error", "message": msg}],
+              "finishedAt": now,
+          }
+          with open("/tmp/king-publish-input/result.json", "w", encoding="utf-8") as f:
+              json.dump(payload, f, ensure_ascii=False, indent=2)
+          PYEOF
+            fi
+          fi
+
+          npx --no-install tsx scripts/github-publish-result.ts \
             --build-id "$BUILD_ID" \
             --project-id "$PROJECT_ID" \
             --version "$BUILD_VERSION" \
@@ -285,18 +642,21 @@ jobs:
             --callback-base-url "$CALLBACK_BASE_URL" \
             --build-job-result "$BUILD_JOB_RESULT"
 
-      - name: Supprimer les artefacts temporaires GitHub Actions
+      - name: Delete temporary GitHub Actions artifacts
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ inputs.build_id }}
           REPO: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           set +e
-          for ART_NAME in "king-archive-${BUILD_ID}" "king-output-${BUILD_ID}"; do
-            IDS=$(gh api "repos/${REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq ".artifacts[] | select(.name==\"${ART_NAME}\") | .id" 2>/dev/null)
-            for ID in $IDS; do
-              gh api -X DELETE "repos/${REPO}/actions/artifacts/${ID}" >/dev/null 2>&1 || true
+          if [[ "$BUILD_ID" =~ ^[a-zA-Z0-9_-]{3,80}$ ]] && [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]; then
+            for ART_NAME in "king-archive-${BUILD_ID}" "king-output-${BUILD_ID}"; do
+              IDS=$(gh api --paginate "repos/${REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq ".artifacts[] | select(.name==\"${ART_NAME}\") | .id" 2>/dev/null)
+              for ID in $IDS; do
+                gh api -X DELETE "repos/${REPO}/actions/artifacts/${ID}" >/dev/null 2>&1 || true
+              done
             done
-          done
+          fi
           rm -rf /tmp/king-publish-input

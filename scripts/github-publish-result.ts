@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   getBlobStoreName,
+  redactBlobText,
   uploadBlobFileDetailed,
   uploadDirectoryToBlob,
   validateBlobCredentials,
@@ -151,22 +152,53 @@ function validateCallbackBaseUrl(rawUrl: string): string {
 async function postCallback(
   callbackOrigin: string,
   buildId: string,
+  projectId: string,
+  version: number,
   token: string,
   payload: Record<string, unknown>,
 ): Promise<void> {
   const endpoint = `${callbackOrigin}/api/internal/builds/${encodeURIComponent(buildId)}/callback`;
-  const resp = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
-    throw new Error(`Callback KING 2.0 refusé (HTTP ${resp.status}) : ${text.slice(0, 300)}`);
+  const body = JSON.stringify({ ...payload, projectId, version });
+  const delays = [1000, 3000];
+  let lastErr: Error | null = null;
+
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body,
+        signal: controller.signal,
+      });
+      if (resp.ok) return;
+
+      const text = redactBlobText(await resp.text().catch(() => '')).slice(0, 300);
+      const retryable = resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+      lastErr = new Error(`Callback KING YVAN refusé (HTTP ${resp.status}) : ${text}`);
+      if (retryable && attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      throw lastErr;
+    } catch (err) {
+      if (err === lastErr) throw err;
+      const msg = redactBlobText(err instanceof Error ? err.message : 'erreur réseau');
+      lastErr = new Error(`Callback KING YVAN inaccessible : ${msg}`);
+      if (attempt < delays.length) {
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+        continue;
+      }
+      throw lastErr;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  if (lastErr) throw lastErr;
 }
 
 async function main(): Promise<void> {
@@ -200,7 +232,7 @@ async function main(): Promise<void> {
   // Handle unexpected crash / timeout in Job 1 or Job 2 gracefully
   if (!result) {
     const msg = `La compilation GitHub Actions s’est interrompue (statut runner : ${buildJobOutcome}). Aucun résultat structuré produit.`;
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       errorCode: 'server_error',
       errorOrigin: 'worker',
@@ -213,8 +245,43 @@ async function main(): Promise<void> {
   }
 
   const logs: BuildLogEntry[] = Array.isArray(result.logs) ? [...result.logs] : [];
+
+  // Guard against mismatched artifact metadata (cross-build / cross-project spoofing)
+  if (
+    result.buildId !== buildId ||
+    result.projectId !== projectId ||
+    Number(result.version) !== version
+  ) {
+    const msg = 'Incohérence détectée dans result.json (buildId, projectId ou version différent du workflow). Publication annulée par sécurité.';
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
+      buildStatus: 'failed',
+      errorCode: 'server_error',
+      errorOrigin: 'worker',
+      errorMessage: msg,
+      githubRunId,
+      logs: [...logs, { ts: new Date().toISOString(), stage: 'verify', level: 'error', message: msg }],
+    });
+    process.exitCode = 1;
+    return;
+  }
+
+  // Never publish a build as succeeded if the isolated build job itself did not finish with "success"
+  if (result.buildStatus === 'succeeded' && buildJobOutcome !== 'success') {
+    const msg = `Résultat de compilation rejeté : le job build_untrusted s’est terminé avec le statut « ${buildJobOutcome} » (attendu : success).`;
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
+      buildStatus: 'failed',
+      errorCode: 'build_error',
+      errorOrigin: 'worker',
+      errorMessage: msg,
+      githubRunId,
+      logs: [...logs, { ts: new Date().toISOString(), stage: 'verify', level: 'error', message: msg }],
+    });
+    process.exitCode = 1;
+    return;
+  }
+
   if (result.buildStatus !== 'succeeded') {
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       mode: result.mode,
       framework: result.framework,
@@ -236,7 +303,7 @@ async function main(): Promise<void> {
   }
 
   // Notify verifying stage (keeps stale-job watchdog happy)
-  await postCallback(callbackOrigin, buildId, workerToken, {
+  await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
     buildStatus: 'verifying',
     githubRunId,
     logs: [
@@ -258,7 +325,7 @@ async function main(): Promise<void> {
   const distCheck = validateSafeDirectory(distDir);
   if (!distCheck.ok) {
     const msg = `Sortie compilée refusée par le contrôle de sécurité : ${distCheck.reason}`;
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       errorCode: 'build_error',
       errorOrigin: 'worker',
@@ -274,7 +341,7 @@ async function main(): Promise<void> {
   const entryAbs = path.join(distDir, entryFile);
   if (entryFile.includes('..') || !fs.existsSync(entryAbs) || fs.statSync(entryAbs).size === 0) {
     const msg = `Fichier d’entrée compilé introuvable ou vide (${entryFile}).`;
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       errorCode: 'build_error',
       errorOrigin: 'compiler',
@@ -291,7 +358,7 @@ async function main(): Promise<void> {
     const msg =
       blobDiag.message ||
       'Secret BLOB_READ_WRITE_TOKEN absent ou invalide dans le job de publication GitHub Actions.';
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       errorCode: 'storage_error',
       errorOrigin: 'storage',
@@ -308,7 +375,7 @@ async function main(): Promise<void> {
   if (outUpload.failed > 0 || outUpload.truncated || outUpload.uploaded === 0) {
     const detail = outUpload.firstErrorMessage ? ` Cause : ${outUpload.firstErrorMessage}` : '';
     const msg = `Échec du transfert des fichiers compilés vers Vercel Blob (${outUpload.uploaded} envoyés, ${outUpload.failed} échecs${outUpload.truncated ? ', tronqué' : ''}).${detail}`;
-    await postCallback(callbackOrigin, buildId, workerToken, {
+    await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
       buildStatus: 'failed',
       errorCode: 'storage_error',
       errorOrigin: 'storage',
@@ -325,18 +392,26 @@ async function main(): Promise<void> {
     try {
       const raw = fs.readFileSync(manifestPath);
       sourceManifest = JSON.parse(raw.toString('utf8')) as SourceTreeManifest;
-      await uploadBlobFileDetailed(
+      const manifestUp = await uploadBlobFileDetailed(
         'builds',
         buildSourceManifestStorageKey(projectId, version),
         manifestPath,
         'application/json',
       );
+      if (!manifestUp.ok) {
+        logs.push({
+          ts: new Date().toISOString(),
+          stage: 'storage',
+          level: 'warn',
+          message: `Le manifeste des sources n’a pas pu être envoyé vers Vercel Blob : ${manifestUp.message || 'erreur'}`,
+        });
+      }
     } catch {
       logs.push({
         ts: new Date().toISOString(),
         stage: 'storage',
         level: 'warn',
-        message: 'Le manifeste des sources n’a pas pu être envoyé vers Vercel Blob.',
+        message: 'Le manifeste des sources n’a pas pu être lu ou envoyé vers Vercel Blob.',
       });
     }
   }
@@ -388,7 +463,7 @@ async function main(): Promise<void> {
     message: `Artefacts compilés transférés vers Vercel Blob privé (${getBlobStoreName()}, ${outUpload.uploaded} fichier(s)).`,
   });
 
-  await postCallback(callbackOrigin, buildId, workerToken, {
+  await postCallback(callbackOrigin, buildId, projectId, version, workerToken, {
     buildStatus: 'succeeded',
     mode: result.mode,
     framework: result.framework,
@@ -412,7 +487,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  const message = err instanceof Error ? err.message : 'Erreur inattendue lors de la publication.';
-  console.error(`[king-publish-result] fatal: ${message}`);
+  const raw = err instanceof Error ? err.message : 'Erreur inattendue lors de la publication.';
+  console.error(`[king-publish-result] fatal: ${redactBlobText(raw)}`);
   process.exitCode = 1;
 });

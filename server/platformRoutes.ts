@@ -1367,7 +1367,13 @@ export function registerPlatformApp(
     let recovered = 0;
 
     for (const job of jobs) {
-      if (job.status !== 'running' && !(job.status === 'queued' && (isVercelServerless || isExternalWorkerConfigured()))) {
+      if (
+        job.status !== 'running' &&
+        !(
+          job.status === 'queued' &&
+          (isVercelServerless || isExternalWorkerConfigured() || isGitHubActionsWorkerConfigured())
+        )
+      ) {
         continue;
       }
       if (activeWorkers.has(job.buildId)) continue;
@@ -1389,7 +1395,7 @@ export function registerPlatformApp(
             errorCode: 'server_error',
             errorOrigin: 'worker',
             errorMessage: reason,
-            canRetry: isDurableStorageConfigured() || fs.existsSync(job.archivePath),
+            canRetry: isAnyRemoteStorageConfigured() || fs.existsSync(job.archivePath),
             finishedAt: new Date().toISOString(),
             logs: [
               ...build.logs,
@@ -2203,14 +2209,30 @@ export function registerPlatformApp(
       });
 
       if (resp.status !== 204 && !resp.ok) {
+        let ghDetail = '';
+        try {
+          const errJson = (await resp.json()) as { message?: unknown };
+          if (typeof errJson?.message === 'string' && errJson.message.trim()) {
+            ghDetail = ` (${errJson.message
+              .trim()
+              .replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[REDACTED]')
+              .replace(/vercel_blob_rw_[A-Za-z0-9_-]+/g, '[REDACTED]')
+              .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+              .slice(0, 240)})`;
+          }
+        } catch {
+          ghDetail = '';
+        }
         const msg =
           resp.status === 401
-            ? 'Jeton GITHUB_DISPATCH_TOKEN invalide ou expiré (HTTP 401).'
+            ? `Jeton GITHUB_DISPATCH_TOKEN invalide ou expiré (HTTP 401)${ghDetail}.`
             : resp.status === 403 || resp.status === 429
-              ? `Déclenchement GitHub Actions refusé (HTTP ${resp.status}) : vérifiez les permissions Actions (Read & write) ou le quota gratuit GitHub Actions.`
+              ? `Déclenchement GitHub Actions refusé (HTTP ${resp.status}) : vérifiez les permissions Actions (Read & write) ou le quota GitHub Actions${ghDetail}.`
               : resp.status === 404
-                ? `Workflow « ${cfg.workflowFile} » introuvable sur ${cfg.owner}/${cfg.repo} (branche ${cfg.ref}).`
-                : `GitHub Actions a refusé le déclenchement (HTTP ${resp.status}).`;
+                ? `Workflow « ${cfg.workflowFile} » introuvable sur ${cfg.owner}/${cfg.repo} (branche ${cfg.ref})${ghDetail}.`
+                : resp.status === 422
+                  ? `Paramètres ou déclencheur workflow_dispatch refusés par GitHub (HTTP 422)${ghDetail}.`
+                  : `GitHub Actions a refusé le déclenchement (HTTP ${resp.status})${ghDetail}.`;
         await persistQueueJobUpdate(job.buildId, { status: 'failed', lastError: msg });
         await persistBuildUpdate(job.buildId, {
           buildStatus: 'failed',
@@ -2690,16 +2712,43 @@ export function registerPlatformApp(
         return;
       }
       const storageKey = build.archiveStorageKey || queuedArchiveStorageKey(buildId);
+      const VERCEL_RESPONSE_STREAM_LIMIT_BYTES = 4 * 1024 * 1024;
+      const tryBlobFirst = preferredBlobOrder(build);
+
+      // Avoid Vercel's 4.5 MB serverless HTTP response limit for large archives
+      if (isVercelServerless && build.archiveSize > VERCEL_RESPONSE_STREAM_LIMIT_BYTES) {
+        if (tryBlobFirst) {
+          res.status(413).json({
+            errorCode: 'blob_direct_required',
+            storageBackend: 'vercel-blob',
+            archiveStorageKey: storageKey,
+            archiveSize: build.archiveSize,
+            error:
+              'Archive supérieure à 4 Mo : le téléchargement direct depuis Vercel Blob privé est requis pour contourner la limite de réponse serverless Vercel (4,5 Mo).',
+          });
+          return;
+        }
+        if (isDurableStorageConfigured()) {
+          const signedUrl = await createSignedStorageUrl(getArchivesBucket(), storageKey, 300);
+          if (signedUrl && /^https:\/\//i.test(signedUrl)) {
+            res.redirect(302, signedUrl);
+            return;
+          }
+        }
+      }
+
       const localPath = getQueuedArchivePath(buildId);
       if (localPath && fs.existsSync(localPath)) {
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.sendFile(localPath);
-        return;
+        const localSize = fs.statSync(localPath).size;
+        if (!(isVercelServerless && localSize > VERCEL_RESPONSE_STREAM_LIMIT_BYTES)) {
+          res.setHeader('Content-Type', 'application/zip');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.sendFile(localPath);
+          return;
+        }
       }
       let buf: Buffer | null = null;
       let blobAccessError: { status: number; code?: string; message?: string } | null = null;
-      const tryBlobFirst = preferredBlobOrder(build);
       if (tryBlobFirst) {
         const blobRes = await downloadBlobObjectDetailed('archives', storageKey);
         if (blobRes.ok) {
@@ -2709,6 +2758,13 @@ export function registerPlatformApp(
         }
       }
       if (!buf && isDurableStorageConfigured()) {
+        if (isVercelServerless && build.archiveSize > VERCEL_RESPONSE_STREAM_LIMIT_BYTES) {
+          const signedUrl = await createSignedStorageUrl(getArchivesBucket(), storageKey, 300);
+          if (signedUrl && /^https:\/\//i.test(signedUrl)) {
+            res.redirect(302, signedUrl);
+            return;
+          }
+        }
         buf = await downloadStorageObject(getArchivesBucket(), storageKey);
       }
       if (!buf && !tryBlobFirst && isVercelBlobConfigured()) {
@@ -2730,6 +2786,26 @@ export function registerPlatformApp(
         }
         res.status(404).json({ error: 'Archive source introuvable dans le stockage durable.' });
         return;
+      }
+      if (isVercelServerless && buf.length > VERCEL_RESPONSE_STREAM_LIMIT_BYTES) {
+        if (isVercelBlobConfigured()) {
+          res.status(413).json({
+            errorCode: 'blob_direct_required',
+            storageBackend: 'vercel-blob',
+            archiveStorageKey: storageKey,
+            archiveSize: buf.length,
+            error:
+              'Archive supérieure à 4 Mo : le téléchargement direct depuis Vercel Blob privé est requis.',
+          });
+          return;
+        }
+        if (isDurableStorageConfigured()) {
+          const signedUrl = await createSignedStorageUrl(getArchivesBucket(), storageKey, 300);
+          if (signedUrl && /^https:\/\//i.test(signedUrl)) {
+            res.redirect(302, signedUrl);
+            return;
+          }
+        }
       }
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader('Content-Length', String(buf.length));
@@ -2764,16 +2840,52 @@ export function registerPlatformApp(
       }
 
       const body = (req.body || {}) as Partial<BuildRecord> & {
+        buildStatus?: string;
+        projectId?: string;
+        version?: number;
         sourceManifest?: SourceTreeManifest;
       };
-      const allowedStatuses = new Set(['queued', 'extracting', 'installing', 'building', 'verifying', 'succeeded', 'failed']);
-      if (!body.buildStatus || !allowedStatuses.has(body.buildStatus)) {
+
+      // Prevent cross-project or cross-version tampering via callback payload
+      if (typeof body.projectId === 'string' && body.projectId.trim() && body.projectId.trim() !== existing.projectId) {
+        res.status(409).json({
+          error: 'Incohérence de projet : le callback ne correspond pas au projectId du build.',
+        });
+        return;
+      }
+      if (
+        body.version !== undefined &&
+        Number.isFinite(Number(body.version)) &&
+        Number(body.version) !== existing.version
+      ) {
+        res.status(409).json({
+          error: 'Incohérence de version : le callback ne correspond pas à la version du build.',
+        });
+        return;
+      }
+
+      const rawStatus = typeof body.buildStatus === 'string' ? body.buildStatus.trim().toLowerCase() : '';
+      const normalizedStatus: BuildRecord['buildStatus'] | null =
+        rawStatus === 'publishing'
+          ? 'verifying'
+          : rawStatus === 'success'
+            ? 'succeeded'
+            : rawStatus === 'queued' ||
+                rawStatus === 'extracting' ||
+                rawStatus === 'installing' ||
+                rawStatus === 'building' ||
+                rawStatus === 'verifying' ||
+                rawStatus === 'succeeded' ||
+                rawStatus === 'failed'
+              ? rawStatus
+              : null;
+      if (!normalizedStatus) {
         res.status(400).json({ error: 'Statut de build invalide.' });
         return;
       }
 
       // Prevent invalid status regression once a build has already succeeded
-      if (existing.buildStatus === 'succeeded' && body.buildStatus !== 'succeeded') {
+      if (existing.buildStatus === 'succeeded' && normalizedStatus !== 'succeeded') {
         res.status(409).json({
           error: 'Transition invalide : un build déjà réussi ne peut pas régresser.',
           buildStatus: existing.buildStatus,
@@ -2816,11 +2928,16 @@ export function registerPlatformApp(
           : existing.githubRunId;
 
       const patch: Partial<BuildRecord> = {
-        buildStatus: body.buildStatus,
+        buildStatus: normalizedStatus,
         logs: sanitizedLogs,
-        errorCode: body.errorCode,
-        errorOrigin: body.errorOrigin,
-        errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage.slice(0, 2000) : undefined,
+        errorCode: normalizedStatus === 'succeeded' ? undefined : body.errorCode,
+        errorOrigin: normalizedStatus === 'succeeded' ? undefined : body.errorOrigin,
+        errorMessage:
+          normalizedStatus === 'succeeded'
+            ? undefined
+            : typeof body.errorMessage === 'string'
+              ? body.errorMessage.slice(0, 2000)
+              : undefined,
         storageBackend: safeStorageBackend,
         blobPrefix: safeBlobPrefix,
         githubRunId: safeGithubRunId,
@@ -2859,21 +2976,21 @@ export function registerPlatformApp(
             ? body.hasSourceArchive
             : existing.hasSourceArchive,
         previewUrl:
-          body.buildStatus === 'succeeded' ? `/previews/${buildId}/` : existing.previewUrl,
+          normalizedStatus === 'succeeded' ? `/previews/${buildId}/` : existing.previewUrl,
         lastBuiltAt:
-          body.buildStatus === 'succeeded' ? new Date().toISOString() : existing.lastBuiltAt,
+          normalizedStatus === 'succeeded' ? new Date().toISOString() : existing.lastBuiltAt,
         finishedAt:
-          body.buildStatus === 'succeeded' || body.buildStatus === 'failed'
+          normalizedStatus === 'succeeded' || normalizedStatus === 'failed'
             ? new Date().toISOString()
             : existing.finishedAt,
-        canRetry: body.buildStatus === 'failed',
+        canRetry: normalizedStatus === 'failed',
       };
 
       try {
         const updated = await persistBuildUpdate(buildId, patch);
-        if (body.buildStatus === 'succeeded') {
+        if (normalizedStatus === 'succeeded') {
           await persistQueueJobUpdate(buildId, { status: 'completed', lastError: undefined });
-        } else if (body.buildStatus === 'failed') {
+        } else if (normalizedStatus === 'failed') {
           await persistQueueJobUpdate(buildId, {
             status: 'failed',
             lastError: patch.errorMessage || 'Compilation échouée (worker externe).',
