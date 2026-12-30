@@ -152,7 +152,7 @@ export function DiscussionsView({
               <h1 className="font-display font-bold text-sm sm:text-base text-white tracking-wide truncate leading-tight">
                 KING YVAN
               </h1>
-              <p className="text-xs font-medium text-[#20D65A] leading-tight mt-0.5">
+              <p className="hidden text-xs font-medium text-[#20D65A] leading-tight mt-0.5">
                 En ligne
               </p>
             </div>
