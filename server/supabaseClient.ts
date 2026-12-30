@@ -258,7 +258,7 @@ export async function fetchProfileFromSupabase(query: {
   return res.ok ? res.profile : null;
 }
 
-export async function upsertProfileInSupabaseResult(profile: {
+export async function upsertProfileInSupabase(profile: {
   supabase_uid?: string | null;
   email: string;
   display_name: string;
@@ -268,7 +268,7 @@ export async function upsertProfileInSupabaseResult(profile: {
   status: 'active' | 'suspended' | 'banned';
   email_verified?: boolean;
   auth_provider?: 'local' | 'supabase';
-}, options?: { preserveExistingRole?: boolean }): Promise<{ ok: boolean; status: number }> {
+}, options?: { preserveExistingRole?: boolean }): Promise<boolean> {
   // Always conflict on `email` (full UNIQUE constraint); idx_profiles_supabase_uid_unique is partial
   // and PostgREST/PostgreSQL rejects ON CONFLICT targeting partial unique indexes.
   const payload: Record<string, unknown> = {
@@ -287,47 +287,7 @@ export async function upsertProfileInSupabaseResult(profile: {
     prefer: 'resolution=merge-duplicates,return=minimal',
     body: payload,
   });
-  if (!res.ok) {
-    console.warn(`[supabase] upsertProfile failed (status=${res.status})`);
-  }
-  return { ok: res.ok, status: res.status };
-}
-
-export async function upsertProfileInSupabase(profile: {
-  supabase_uid?: string | null;
-  email: string;
-  display_name: string;
-  handle?: string | null;
-  phone?: string | null;
-  role: 'client' | 'admin';
-  status: 'active' | 'suspended' | 'banned';
-  email_verified?: boolean;
-  auth_provider?: 'local' | 'supabase';
-}, options?: { preserveExistingRole?: boolean }): Promise<boolean> {
-  const res = await upsertProfileInSupabaseResult(profile, options);
   return res.ok;
-}
-
-export async function upsertSessionInSupabaseResult(session: {
-  session_id: string;
-  user_ref: string;
-  role: 'client' | 'admin';
-  token_hash: string;
-  auth_provider: 'local' | 'supabase';
-  ip_masked: string;
-  user_agent_summary: string;
-  expires_at: string;
-  revoked_at?: string | null;
-}): Promise<{ ok: boolean; status: number }> {
-  const res = await supabaseRequest('/rest/v1/user_sessions?on_conflict=session_id', {
-    method: 'POST',
-    prefer: 'resolution=merge-duplicates,return=minimal',
-    body: session,
-  });
-  if (!res.ok) {
-    console.warn(`[supabase] upsertSession failed (status=${res.status})`);
-  }
-  return { ok: res.ok, status: res.status };
 }
 
 export async function upsertSessionInSupabase(session: {
@@ -341,7 +301,11 @@ export async function upsertSessionInSupabase(session: {
   expires_at: string;
   revoked_at?: string | null;
 }): Promise<boolean> {
-  const res = await upsertSessionInSupabaseResult(session);
+  const res = await supabaseRequest('/rest/v1/user_sessions?on_conflict=session_id', {
+    method: 'POST',
+    prefer: 'resolution=merge-duplicates,return=minimal',
+    body: session,
+  });
   return res.ok;
 }
 
@@ -370,18 +334,6 @@ export async function revokeSessionInSupabase(tokenHash: string): Promise<boolea
   if (!getSupabaseStatus().configured || !/^[a-f0-9]{64}$/i.test(tokenHash)) return false;
   const res = await supabaseRequest(
     `/rest/v1/user_sessions?token_hash=eq.${encodeURIComponent(tokenHash)}`,
-    {
-      method: 'PATCH',
-      body: { revoked_at: new Date().toISOString() },
-    },
-  );
-  return res.ok;
-}
-
-export async function revokeSessionByIdInSupabase(sessionId: string): Promise<boolean> {
-  if (!getSupabaseStatus().configured || !sessionId.trim()) return false;
-  const res = await supabaseRequest(
-    `/rest/v1/user_sessions?session_id=eq.${encodeURIComponent(sessionId.trim())}`,
     {
       method: 'PATCH',
       body: { revoked_at: new Date().toISOString() },
@@ -420,40 +372,6 @@ export async function upsertBlockInSupabase(block: {
   return res.ok;
 }
 
-export async function liftBlockInSupabase(blockId: string): Promise<boolean> {
-  if (!getSupabaseStatus().configured || !blockId.trim()) return false;
-  const res = await supabaseRequest(
-    `/rest/v1/blocked_entities?block_id=eq.${encodeURIComponent(blockId.trim())}`,
-    {
-      method: 'PATCH',
-      body: { status: 'lifted' },
-    },
-  );
-  return res.ok;
-}
-
-export async function isEntityBlockedInSupabase(
-  entityType: 'user' | 'session' | 'ip_temp',
-  targets: string[],
-): Promise<boolean> {
-  if (!getSupabaseStatus().configured) return false;
-  const cleanTargets = Array.from(new Set(targets.map((t) => t.trim()).filter(Boolean)));
-  if (cleanTargets.length === 0) return false;
-  for (const target of cleanTargets) {
-    const res = await supabaseRequest(
-      `/rest/v1/blocked_entities?select=block_id,permanent,expires_at,status&entity_type=eq.${encodeURIComponent(entityType)}&target=eq.${encodeURIComponent(target)}&status=eq.active&limit=5`,
-      { method: 'GET', timeoutMs: 2500 },
-    );
-    if (!res.ok || !Array.isArray(res.json)) continue;
-    const now = Date.now();
-    for (const row of res.json as Array<{ permanent?: boolean; expires_at?: string | null }>) {
-      if (row.permanent) return true;
-      if (!row.expires_at || new Date(row.expires_at).getTime() > now) return true;
-    }
-  }
-  return false;
-}
-
 export async function checkSharedRateLimitInSupabase(input: {
   bucketKey: string;
   windowSeconds: number;
@@ -475,4 +393,3 @@ export async function checkSharedRateLimitInSupabase(input: {
   if (typeof row.allowed !== 'boolean') return null;
   return { allowed: row.allowed, count: Number(row.hit_count ?? 0) };
 }
-

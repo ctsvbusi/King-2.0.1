@@ -334,48 +334,9 @@ export const FRAMEWORK_LABELS: Record<string, string> = {
   unknown: 'Projet web',
 };
 
-function isRunningInIframe(): boolean {
-  if (typeof window === 'undefined') return false;
-  try {
-    return window.self !== window.top;
-  } catch {
-    return true;
-  }
-}
-
-function readBrowserCookie(name: string): string | null {
-  if (typeof document === 'undefined' || !document.cookie) return null;
-  const prefix = `${name}=`;
-  for (const rawPart of document.cookie.split(';')) {
-    const part = rawPart.trim();
-    if (part.startsWith(prefix)) {
-      const value = part.slice(prefix.length).trim();
-      if (!value) return null;
-      try {
-        return decodeURIComponent(value);
-      } catch {
-        return value;
-      }
-    }
-  }
-  return null;
-}
-
-const COMMON_HEADERS: Record<string, string> = {
+const COMMON_HEADERS = {
   'X-Requested-With': 'KING-Platform',
 };
-
-function buildBaseHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { ...COMMON_HEADERS };
-  if (isRunningInIframe()) {
-    headers['X-Djassa-Iframe'] = '1';
-  }
-  const csrf = readBrowserCookie('djassa_csrf');
-  if (csrf) {
-    headers['X-CSRF-Token'] = csrf;
-  }
-  return headers;
-}
 
 // Session token is held strictly in JavaScript memory (never written to localStorage/sessionStorage)
 let inMemoryAuthToken: string | null = null;
@@ -390,7 +351,7 @@ export function getApiAuthToken(): string | null {
 
 export function getApiAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return {
-    ...buildBaseHeaders(),
+    ...COMMON_HEADERS,
     ...(inMemoryAuthToken ? { Authorization: `Bearer ${inMemoryAuthToken}` } : {}),
     ...extra,
   };
@@ -1498,7 +1459,7 @@ export interface ServerAuthStatus {
 export async function fetchAuthStatus(): Promise<ServerAuthStatus> {
   try {
     const res = await fetch('/api/auth/status', {
-      headers: buildBaseHeaders(),
+      headers: COMMON_HEADERS,
       credentials: 'same-origin',
       cache: 'no-store',
     });
@@ -1653,7 +1614,7 @@ export async function serverAdminClaim(input: {
 export async function fetchSecurityChallenge(): Promise<string | null> {
   try {
     const res = await fetch('/api/security/challenge', {
-      headers: buildBaseHeaders(),
+      headers: COMMON_HEADERS,
       credentials: 'same-origin',
       cache: 'no-store',
     });

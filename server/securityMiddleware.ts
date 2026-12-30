@@ -8,9 +8,7 @@ import {
   getIpRiskScore,
   hashIpKey,
   isEntityBlocked,
-  isServerlessRuntime,
   recordSecurityEvent,
-  SESSION_TTL_SECONDS,
   sha256Hex,
   upsertAccount,
   verifyServerSessionToken,
@@ -19,37 +17,21 @@ import {
 } from './securityStore.ts';
 import { verifySupabaseAccessToken } from './supabaseAuthVerifier.ts';
 import {
-  checkSharedRateLimitInSupabase,
   fetchProfileFromSupabase,
-  getSupabaseStatus,
-  isEntityBlockedInSupabase,
   logSecurityEventToSupabase,
   lookupSessionInSupabase,
 } from './supabaseClient.ts';
 
 // ---------- Secrets & signing keys (env first, CSPRNG in-memory fallback) ----------
 
-const HAS_CONFIGURED_SESSION_SECRET = Boolean(
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 24,
-);
-const SESSION_SIGNING_SECRET = HAS_CONFIGURED_SESSION_SECRET
-  ? process.env.SESSION_SECRET!.trim()
-  : crypto.randomBytes(32).toString('hex');
+const SESSION_SIGNING_SECRET =
+  (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 24
+    ? process.env.SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex'));
 
 const CHALLENGE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MIN_HUMAN_FILL_MS = 900; // <0.9s fill time raises bot signal (never bans alone)
 const usedChallengeNonces = new Map<string, number>();
-
-export const PROD_ALLOWED_ORIGIN = 'https://king-2-0-1.vercel.app';
-export const CSRF_COOKIE_NAME = 'djassa_csrf';
-
-export function isProductionRuntime(): boolean {
-  if (process.env.VERCEL_ENV === 'production') return true;
-  if (process.env.VERCEL === '1' && process.env.VERCEL_ENV !== 'preview' && process.env.VERCEL_ENV !== 'development') {
-    return true;
-  }
-  return process.env.NODE_ENV === 'production';
-}
 
 export type AuthSource = 'bearer' | 'cookie' | 'none';
 
@@ -142,81 +124,47 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-/**
- * Detects whether the request originates from an embedded iframe context.
- * Only in that case should session cookies downgrade from SameSite=Lax to SameSite=None; Secure; Partitioned.
- */
-export function isEmbeddedIframeRequest(req: Request): boolean {
-  const secFetchDest = String(req.headers['sec-fetch-dest'] || '').trim().toLowerCase();
-  if (secFetchDest === 'iframe') return true;
-  const iframeHint = String(req.headers['x-djassa-iframe'] || '').trim();
-  if (iframeHint === '1') return true;
-  return false;
-}
-
-function buildCookieAttributes(req: Request, maxAgeSec: number, httpOnly: boolean): string[] {
-  const secure = isRequestHttps(req) || isProductionRuntime();
-  const inIframe = isEmbeddedIframeRequest(req);
-  const parts: string[] = ['Path=/'];
-  if (httpOnly) parts.push('HttpOnly');
-  parts.push(`Max-Age=${maxAgeSec}`);
-  if (maxAgeSec <= 0) {
-    parts.push('Expires=Thu, 01 Jan 1970 00:00:00 GMT');
-  }
-  if (secure) {
-    parts.push('Secure');
-    if (inIframe) {
-      parts.push('SameSite=None', 'Partitioned');
-    } else {
-      parts.push('SameSite=Lax');
-    }
-  } else {
-    parts.push('SameSite=Lax');
-  }
-  return parts;
-}
-
-export function ensureCsrfCookie(req: Request, res: Response, forceRotate = false): string {
-  const existing = parseCookies(req.headers.cookie)[CSRF_COOKIE_NAME];
-  const token =
-    !forceRotate && existing && /^[A-Za-z0-9_-]{24,128}$/.test(existing)
-      ? existing
-      : crypto.randomBytes(24).toString('base64url');
-  const attrs = buildCookieAttributes(req, SESSION_TTL_SECONDS, false);
-  res.append('Set-Cookie', [`${CSRF_COOKIE_NAME}=${encodeURIComponent(token)}`, ...attrs].join('; '));
-  return token;
-}
-
 export function setSessionCookie(
   req: Request,
   res: Response,
   rawToken: string,
   expiresAtIso: string,
-  _options?: { sessionOnly?: boolean },
+  options?: { sessionOnly?: boolean },
 ): void {
-  const rawMaxAge = Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000);
-  const maxAgeSec = Math.max(60, Math.min(SESSION_TTL_SECONDS, Number.isFinite(rawMaxAge) ? rawMaxAge : SESSION_TTL_SECONDS));
-  const attrs = buildCookieAttributes(req, maxAgeSec, true);
-  res.append('Set-Cookie', [`${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`, ...attrs].join('; '));
-  // Pair every newly issued session cookie with a matching double-submit CSRF cookie
-  ensureCsrfCookie(req, res, true);
+  const maxAgeSec = Math.max(60, Math.floor((new Date(expiresAtIso).getTime() - Date.now()) / 1000));
+  const secure = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+  ];
+  if (!options?.sessionOnly) {
+    parts.push(`Max-Age=${maxAgeSec}`);
+  }
+  if (secure) {
+    // SameSite=None; Secure; Partitioned supports embedded HTTPS preview iframes safely
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const secure = isRequestHttps(req) || isProductionRuntime();
-  const clearVariants = (name: string, httpOnly: boolean) => {
-    const base = [`${name}=`, 'Path=/', 'Max-Age=0', 'Expires=Thu, 01 Jan 1970 00:00:00 GMT'];
-    if (httpOnly) base.push('HttpOnly');
-    if (secure) {
-      // Clear both SameSite=Lax and SameSite=None; Partitioned variants so logout always removes the cookie
-      res.append('Set-Cookie', [...base, 'Secure', 'SameSite=Lax'].join('; '));
-      res.append('Set-Cookie', [...base, 'Secure', 'SameSite=None', 'Partitioned'].join('; '));
-    } else {
-      res.append('Set-Cookie', [...base, 'SameSite=Lax'].join('; '));
-    }
-  };
-  clearVariants(SESSION_COOKIE_NAME, true);
-  clearVariants(CSRF_COOKIE_NAME, false);
+  const secure = isRequestHttps(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+  ];
+  if (secure) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function extractBearerToken(req: Request): string | null {
@@ -276,54 +224,41 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   next();
 }
 
-// ---------- Explicit CORS allowlist (NO wildcard on /api/*; prod strictly locked to king-2-0-1.vercel.app) ----------
+// ---------- Explicit CORS allowlist (NO wildcard on /api/*) ----------
 
-function getAllowedOriginSet(req: Request): Set<string> {
+function getAllowedHostSet(req: Request): Set<string> {
   const allowed = new Set<string>();
-  allowed.add(PROD_ALLOWED_ORIGIN);
-
+  const xfh = req.headers['x-forwarded-host'];
+  if (typeof xfh === 'string') {
+    for (const h of xfh.split(',')) {
+      if (h.trim()) allowed.add(h.trim().toLowerCase());
+    }
+  }
+  if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
+    allowed.add(req.headers.host.trim().toLowerCase());
+  }
+  if (typeof process.env.APP_URL === 'string' && process.env.APP_URL.trim()) {
+    try {
+      allowed.add(new URL(process.env.APP_URL.trim()).host.toLowerCase());
+    } catch {
+      // ignore invalid URL
+    }
+  }
   if (typeof process.env.ALLOWED_ORIGINS === 'string' && process.env.ALLOWED_ORIGINS.trim()) {
     for (const raw of process.env.ALLOWED_ORIGINS.split(',')) {
       const trimmed = raw.trim();
-      if (!trimmed || trimmed === '*') continue;
+      if (!trimmed) continue;
       try {
-        allowed.add(new URL(trimmed).origin.toLowerCase());
+        allowed.add(new URL(trimmed).host.toLowerCase());
       } catch {
-        // ignore invalid origin
+        allowed.add(trimmed.toLowerCase());
       }
     }
   }
-
-  // Strictly restrict production CORS to https://king-2-0-1.vercel.app (+ explicit ALLOWED_ORIGINS).
-  // Allow same-host / preview hosts only outside production so local dev & AI Studio preview work cleanly.
-  if (!isProductionRuntime()) {
-    const xfh = req.headers['x-forwarded-host'];
-    if (typeof xfh === 'string') {
-      for (const h of xfh.split(',')) {
-        const host = h.trim().toLowerCase();
-        if (host) {
-          allowed.add(`https://${host}`);
-          allowed.add(`http://${host}`);
-        }
-      }
-    }
-    if (typeof req.headers.host === 'string' && req.headers.host.trim()) {
-      const host = req.headers.host.trim().toLowerCase();
-      allowed.add(`https://${host}`);
-      allowed.add(`http://${host}`);
-    }
-    if (typeof process.env.APP_URL === 'string' && process.env.APP_URL.trim()) {
-      try {
-        allowed.add(new URL(process.env.APP_URL.trim()).origin.toLowerCase());
-      } catch {
-        // ignore invalid URL
-      }
-    }
-    for (const vercelHost of [process.env.VERCEL_URL]) {
-      if (typeof vercelHost === 'string' && vercelHost.trim()) {
-        const cleaned = vercelHost.trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
-        if (cleaned) allowed.add(`https://${cleaned}`);
-      }
+  for (const vercelHost of [process.env.VERCEL_URL, process.env.VERCEL_PROJECT_PRODUCTION_URL]) {
+    if (typeof vercelHost === 'string' && vercelHost.trim()) {
+      const cleaned = vercelHost.trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+      if (cleaned) allowed.add(cleaned);
     }
   }
   return allowed;
@@ -333,9 +268,7 @@ export function isOriginAllowed(req: Request, origin: string): boolean {
   try {
     const parsed = new URL(origin);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    const normalized = parsed.origin.toLowerCase();
-    if (isProductionRuntime() && parsed.protocol !== 'https:') return false;
-    return getAllowedOriginSet(req).has(normalized);
+    return getAllowedHostSet(req).has(parsed.host.toLowerCase());
   } catch {
     return false;
   }
@@ -343,15 +276,15 @@ export function isOriginAllowed(req: Request, origin: string): boolean {
 
 export function apiCorsAndOriginMiddleware(req: Request, res: Response, next: NextFunction): void {
   const origin = req.headers.origin;
-  res.setHeader('Vary', 'Origin');
   if (origin) {
     if (isOriginAllowed(req, origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-Requested-With, X-CSRF-Token, X-Djassa-Iframe, X-File-Name, X-Project-Id, X-Project-Title, X-Allow-Static',
+        'Authorization, Content-Type, X-Requested-With, X-File-Name, X-Project-Id, X-Project-Title, X-Allow-Static',
       );
       res.setHeader('Access-Control-Max-Age', '600');
     } else if (req.method === 'OPTIONS') {
@@ -364,17 +297,6 @@ export function apiCorsAndOriginMiddleware(req: Request, res: Response, next: Ne
     return;
   }
   next();
-}
-
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const ab = Buffer.from(a, 'utf8');
-  const bb = Buffer.from(b, 'utf8');
-  if (ab.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ab, bb);
-}
-
-function isMutatingMethod(method: string): boolean {
-  return method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
 }
 
 export function requireSafeOriginHeader(req: Request, res: Response, next: NextFunction): void {
@@ -397,96 +319,27 @@ export function requireSafeOriginHeader(req: Request, res: Response, next: NextF
     });
     return;
   }
-
-  // Referer origin fallback check when Origin is absent on mutating browser requests
-  const referer = typeof req.headers.referer === 'string' ? req.headers.referer : '';
-  if (!origin && referer && isMutatingMethod(req.method)) {
-    try {
-      const refOrigin = new URL(referer).origin;
-      if (!isOriginAllowed(req, refOrigin)) {
-        res.status(403).json({ error: 'Requête inter-sites refusée (protection CSRF).' });
-        return;
-      }
-    } catch {
-      res.status(403).json({ error: 'En-tête Referer invalide.' });
-      return;
-    }
-  }
-
-  // Strict CSRF guard for state-changing requests not authenticated solely by Bearer token
-  if (isMutatingMethod(req.method)) {
-    const hasBearer = Boolean(extractBearerToken(req));
-    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
-    const isCookieAuth = req.authCtx?.authSource === 'cookie';
-    const hasCustomHeader = String(req.headers['x-requested-with'] || '').trim().length > 0;
-    const cookies = parseCookies(req.headers.cookie);
-    const hasSessionCookie = Boolean(cookies[SESSION_COOKIE_NAME]);
-
-    if (!hasBearer && secFetchSite === 'cross-site' && !isEmbeddedIframeRequest(req)) {
+  // Defense-in-depth CSRF guard for cookie-authenticated state-changing requests
+  const isMutating = req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE';
+  if (isMutating && req.authCtx?.authSource === 'cookie') {
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    const hasCustomHeader = Boolean(req.headers['x-requested-with']);
+    if (!origin && secFetchSite === 'cross-site' && !hasCustomHeader) {
       recordSecurityEvent({
         eventType: 'access_denied',
-        userId: req.authCtx?.userId,
+        userId: req.authCtx.userId,
         ip: getClientIp(req),
         endpoint: req.path,
         method: req.method,
         riskScore: 55,
         decision: 'denied',
-        reason: 'Requête mutante inter-sites refusée (protection CSRF).',
+        reason: 'Requête mutante inter-sites par cookie refusée (protection CSRF).',
       });
       res.status(403).json({ error: 'Requête inter-sites refusée (protection CSRF).' });
       return;
     }
-
-    if ((isCookieAuth || (hasSessionCookie && !hasBearer)) && !hasCustomHeader) {
-      recordSecurityEvent({
-        eventType: 'access_denied',
-        userId: req.authCtx?.userId,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 55,
-        decision: 'denied',
-        reason: 'En-tête CSRF manquant sur requête mutante par cookie.',
-      });
-      res.status(403).json({ error: 'Vérification CSRF échouée : en-tête requis manquant.' });
-      return;
-    }
-
-    // Double-submit CSRF token check whenever the server-issued djassa_csrf cookie is present
-    const csrfCookie = cookies[CSRF_COOKIE_NAME];
-    const csrfHeader = String(req.headers['x-csrf-token'] || '').trim();
-    if ((isCookieAuth || (hasSessionCookie && !hasBearer)) && csrfCookie && (!csrfHeader || !timingSafeStringEqual(csrfCookie, csrfHeader))) {
-      recordSecurityEvent({
-        eventType: 'access_denied',
-        userId: req.authCtx?.userId,
-        ip: getClientIp(req),
-        endpoint: req.path,
-        method: req.method,
-        riskScore: 60,
-        decision: 'denied',
-        reason: 'Jeton CSRF invalide ou manquant (double-submit).',
-      });
-      res.status(403).json({ error: 'Jeton de sécurité CSRF invalide. Rechargez la page.' });
-      return;
-    }
   }
   next();
-}
-
-/**
- * Global CSRF guard mounted on `/api` after `attachAuthContext`.
- * Skips safe read methods and server-to-server internal worker callbacks (Bearer token authenticated).
- */
-export function csrfProtectionMiddleware(req: Request, res: Response, next: NextFunction): void {
-  if (!isMutatingMethod(req.method)) {
-    next();
-    return;
-  }
-  if (req.path.startsWith('/internal/') && extractBearerToken(req)) {
-    next();
-    return;
-  }
-  requireSafeOriginHeader(req, res, next);
 }
 
 // ---------- Pluggable Sliding-Window Rate Limiter (single-instance memory or shared Supabase store) ----------
@@ -534,23 +387,6 @@ export const defaultMemoryRateLimitStore: RateLimitStore = {
   },
 };
 
-export const defaultSharedRateLimitStore: RateLimitStore = {
-  async hit(bucketKey: string, windowMs: number, maxRequests: number) {
-    if (getSupabaseStatus().configured) {
-      const remote = await checkSharedRateLimitInSupabase({
-        bucketKey,
-        windowSeconds: Math.max(1, Math.ceil(windowMs / 1000)),
-        maxRequests,
-      });
-      if (remote) return remote;
-    }
-    return defaultMemoryRateLimitStore.hit(bucketKey, windowMs, maxRequests);
-  },
-  reset() {
-    defaultMemoryRateLimitStore.reset();
-  },
-};
-
 export function createRateLimiter(options: {
   name: string;
   windowMs: number;
@@ -559,13 +395,12 @@ export function createRateLimiter(options: {
   keyFn?: (req: Request) => string;
   store?: RateLimitStore;
 }) {
-  const store =
-    options.store ?? (isServerlessRuntime() ? defaultSharedRateLimitStore : defaultMemoryRateLimitStore);
+  const store = options.store ?? defaultMemoryRateLimitStore;
   return (req: Request, res: Response, next: NextFunction): void => {
     const ip = getClientIp(req);
     const ipKey = hashIpKey(ip);
-    const localTempBlock = isEntityBlocked('ip_temp', ipKey);
-    if (localTempBlock && !req.path.startsWith('/api/health')) {
+    const tempBlock = isEntityBlocked('ip_temp', ipKey);
+    if (tempBlock && !req.path.startsWith('/api/health')) {
       res.setHeader('Retry-After', '120');
       res.status(429).json({
         error: 'Trop de tentatives détectées. Accès temporairement limité.',
@@ -735,11 +570,7 @@ export function evaluateFormBotRisk(input: {
   if (tokenStr || input.requireChallenge) {
     const ver = verifyFormChallengeToken(tokenStr);
     if (!ver.valid) {
-      // On serverless without a shared SESSION_SECRET env var, per-lambda random secrets
-      // will mismatch across invocations: do not falsely penalize legitimate signups.
-      const ignoreCrossLambdaMismatch =
-        ver.reason === 'invalid_signature' && isServerlessRuntime() && !HAS_CONFIGURED_SESSION_SECRET;
-      if (!ignoreCrossLambdaMismatch && (input.requireChallenge || tokenStr)) {
+      if (input.requireChallenge || tokenStr) {
         const pts = ver.reason === 'replayed_token' ? 30 : 12;
         const added = addRiskSignal(ip, pts, `challenge:${ver.reason}`);
         score = added.score;
@@ -876,126 +707,48 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
 
   // 1. Check server-issued opaque session token (hashed lookup, expiration, revocation)
   if (token.startsWith('ky_')) {
-    const sbConfigured = getSupabaseStatus().configured;
-    const preferSupabaseAuthoritative = isServerlessRuntime() && sbConfigured;
-
-    // Outside serverless (or when Supabase isn't configured), allow fast local session check
-    if (!preferSupabaseAuthoritative) {
-      const verified = verifyServerSessionToken(token);
-      if (verified && !isEntityBlocked('session', verified.session.id)) {
-        if (verified.account && !isEntityBlocked('user', verified.account.id)) {
-          req.authCtx = {
-            userId: verified.account.id,
-            email: verified.account.email,
-            name: verified.account.name,
-            role: verified.account.role,
-            authProvider: verified.session.authProvider,
-            authSource: source,
-            emailVerified: verified.account.emailVerified,
-            session: verified.session,
-            account: verified.account,
-            rawToken: token,
-          };
-        }
-        next();
-        return;
-      }
-    }
-
-    // Authoritative Supabase lookup (Vercel serverless & cold-start hydration across lambdas)
-    const tokenHash = sha256Hex(token);
-    const remoteSess = sbConfigured ? await lookupSessionInSupabase(tokenHash) : null;
-    if (remoteSess) {
-      const [sessionBlocked, userBlocked] = await Promise.all([
-        isEntityBlockedInSupabase('session', [remoteSess.session_id]),
-        isEntityBlockedInSupabase('user', [remoteSess.user_ref]),
-      ]);
-      if (sessionBlocked || userBlocked || isEntityBlocked('session', remoteSess.session_id)) {
-        next();
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const userRef = remoteSess.user_ref.trim();
-      const isEmailRef = userRef.includes('@');
-
-      // Always fetch authoritative profile (role, status, email, name) from Supabase when email ref exists
-      const remoteProfile = isEmailRef
-        ? await fetchProfileFromSupabase({ email: userRef.toLowerCase() })
-        : null;
-
-      if (remoteProfile) {
-        if (remoteProfile.status !== 'active') {
-          next();
-          return;
-        }
-        const computedId = remoteProfile.supabase_uid
-          ? `user_sb_${sha256Hex(remoteProfile.supabase_uid).slice(0, 12)}`
-          : `user_${sha256Hex(remoteProfile.email).slice(0, 12)}`;
-        const hydratedBlocked = await isEntityBlockedInSupabase('user', [computedId]);
-        if (hydratedBlocked || isEntityBlocked('user', computedId)) {
-          next();
-          return;
-        }
-        const hydrated: ServerAccountRecord = {
-          id: computedId,
-          supabaseUid: remoteProfile.supabase_uid || undefined,
-          name: remoteProfile.display_name || remoteProfile.email.split('@')[0],
-          handle: remoteProfile.handle || '@client',
-          phone: remoteProfile.phone || undefined,
-          email: remoteProfile.email,
-          role: remoteProfile.role === 'admin' ? 'admin' : 'client',
-          status: remoteProfile.status,
-          passwordHash: '',
-          emailVerified: Boolean(remoteProfile.email_verified),
-          suspensionReason: remoteProfile.suspension_reason || undefined,
-          createdAt: remoteProfile.created_at || nowIso,
-          updatedAt: remoteProfile.updated_at || nowIso,
-          lastActiveAt: nowIso,
-        };
-        if (!isServerlessRuntime()) {
-          upsertAccount(hydrated);
-        }
+    const verified = verifyServerSessionToken(token);
+    if (verified && !isEntityBlocked('session', verified.session.id)) {
+      if (verified.account && !isEntityBlocked('user', verified.account.id)) {
         req.authCtx = {
-          userId: hydrated.id,
-          email: hydrated.email,
-          name: hydrated.name,
-          role: hydrated.role,
-          authProvider: remoteSess.auth_provider,
+          userId: verified.account.id,
+          email: verified.account.email,
+          name: verified.account.name,
+          role: verified.account.role,
+          authProvider: verified.session.authProvider,
           authSource: source,
-          emailVerified: hydrated.emailVerified,
-          session: {
-            id: remoteSess.session_id,
-            userId: hydrated.id,
-            role: hydrated.role,
-            tokenHash: remoteSess.token_hash,
-            authProvider: remoteSess.auth_provider,
-            ipMasked: remoteSess.ip_masked || 'inconnue',
-            userAgentSummary: remoteSess.user_agent_summary || 'Navigateur',
-            deviceFingerprint: '',
-            createdAt: remoteSess.created_at || nowIso,
-            lastSeenAt: nowIso,
-            expiresAt: remoteSess.expires_at,
-          },
-          account: hydrated,
+          emailVerified: verified.account.emailVerified,
+          session: verified.session,
+          account: verified.account,
           rawToken: token,
         };
-      } else {
-        // Fallback when user_ref is not an email (legacy session) or profile row hasn't synced yet
-        const localAccount = isServerlessRuntime() ? null : findAccountById(userRef);
-        if (localAccount && localAccount.status === 'active' && !isEntityBlocked('user', localAccount.id)) {
+      }
+      next();
+      return;
+    }
+
+    // Serverless cold-start fallback: look up hashed session & profile strictly server-side in Supabase
+    const tokenHash = sha256Hex(token);
+    const remoteSess = await lookupSessionInSupabase(tokenHash);
+    if (remoteSess && !isEntityBlocked('session', remoteSess.session_id)) {
+      let account = findAccountById(remoteSess.user_ref);
+      if (!account && remoteSess.user_ref.startsWith('user_sb_')) {
+        // Hydrate from Supabase profiles is not possible by hashed id alone; keep minimal server-verified context
+        const nowIso = new Date().toISOString();
+        const remoteRole = remoteSess.role === 'admin' ? 'admin' : 'client';
+        if (!isEntityBlocked('user', remoteSess.user_ref)) {
           req.authCtx = {
-            userId: localAccount.id,
-            email: localAccount.email,
-            name: localAccount.name,
-            role: localAccount.role,
+            userId: remoteSess.user_ref,
+            email: '',
+            name: 'Utilisateur',
+            role: remoteRole,
             authProvider: remoteSess.auth_provider,
             authSource: source,
-            emailVerified: localAccount.emailVerified,
+            emailVerified: true,
             session: {
               id: remoteSess.session_id,
-              userId: localAccount.id,
-              role: localAccount.role,
+              userId: remoteSess.user_ref,
+              role: remoteRole,
               tokenHash: remoteSess.token_hash,
               authProvider: remoteSess.auth_provider,
               ipMasked: remoteSess.ip_masked || 'inconnue',
@@ -1005,24 +758,70 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
               lastSeenAt: nowIso,
               expiresAt: remoteSess.expires_at,
             },
-            account: localAccount,
+            account: null,
             rawToken: token,
           };
-        } else if (userRef && !isEmailRef) {
-          const remoteRole = remoteSess.role === 'admin' ? 'admin' : 'client';
-          if (!isEntityBlocked('user', userRef)) {
+        }
+      } else if (account && account.status === 'active' && !isEntityBlocked('user', account.id)) {
+        req.authCtx = {
+          userId: account.id,
+          email: account.email,
+          name: account.name,
+          role: account.role,
+          authProvider: remoteSess.auth_provider,
+          authSource: source,
+          emailVerified: account.emailVerified,
+          session: {
+            id: remoteSess.session_id,
+            userId: account.id,
+            role: account.role,
+            tokenHash: remoteSess.token_hash,
+            authProvider: remoteSess.auth_provider,
+            ipMasked: remoteSess.ip_masked || 'inconnue',
+            userAgentSummary: remoteSess.user_agent_summary || 'Navigateur',
+            deviceFingerprint: '',
+            createdAt: remoteSess.created_at || new Date().toISOString(),
+            lastSeenAt: new Date().toISOString(),
+            expiresAt: remoteSess.expires_at,
+          },
+          account,
+          rawToken: token,
+        };
+      } else if (!account && remoteSess.user_ref.includes('@')) {
+        const remoteProfile = await fetchProfileFromSupabase({ email: remoteSess.user_ref });
+        if (remoteProfile && remoteProfile.status === 'active') {
+          const nowIso = new Date().toISOString();
+          const hydrated: ServerAccountRecord = {
+            id: remoteProfile.supabase_uid
+              ? `user_sb_${sha256Hex(remoteProfile.supabase_uid).slice(0, 12)}`
+              : `user_${sha256Hex(remoteProfile.email).slice(0, 12)}`,
+            supabaseUid: remoteProfile.supabase_uid || undefined,
+            name: remoteProfile.display_name || remoteProfile.email.split('@')[0],
+            handle: remoteProfile.handle || '@client',
+            phone: remoteProfile.phone || undefined,
+            email: remoteProfile.email,
+            role: remoteProfile.role,
+            status: remoteProfile.status,
+            passwordHash: '',
+            emailVerified: Boolean(remoteProfile.email_verified),
+            createdAt: remoteProfile.created_at || nowIso,
+            updatedAt: remoteProfile.updated_at || nowIso,
+            lastActiveAt: nowIso,
+          };
+          account = upsertAccount(hydrated);
+          if (!isEntityBlocked('user', account.id)) {
             req.authCtx = {
-              userId: userRef,
-              email: '',
-              name: 'Utilisateur',
-              role: remoteRole,
+              userId: account.id,
+              email: account.email,
+              name: account.name,
+              role: account.role,
               authProvider: remoteSess.auth_provider,
               authSource: source,
-              emailVerified: true,
+              emailVerified: account.emailVerified,
               session: {
                 id: remoteSess.session_id,
-                userId: userRef,
-                role: remoteRole,
+                userId: account.id,
+                role: account.role,
                 tokenHash: remoteSess.token_hash,
                 authProvider: remoteSess.auth_provider,
                 ipMasked: remoteSess.ip_masked || 'inconnue',
@@ -1032,7 +831,7 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
                 lastSeenAt: nowIso,
                 expiresAt: remoteSess.expires_at,
               },
-              account: null,
+              account,
               rawToken: token,
             };
           }
@@ -1047,9 +846,8 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
   if (token.split('.').length === 3) {
     const sb = await verifySupabaseAccessToken(token);
     if (sb.ok && !sb.payload.banned) {
-      const sbConfigured = getSupabaseStatus().configured;
-      let profile = isServerlessRuntime() && sbConfigured ? null : findAccountBySupabaseUid(sb.payload.uid);
-      if (!profile && sbConfigured) {
+      let profile = findAccountBySupabaseUid(sb.payload.uid);
+      if (!profile) {
         const remoteProfile = await fetchProfileFromSupabase({
           supabaseUid: sb.payload.uid,
           email: sb.payload.email,
@@ -1058,7 +856,7 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
           const nowIso = new Date().toISOString();
           const resolvedRole: 'client' | 'admin' =
             remoteProfile.role === 'admin' || sb.payload.appRole === 'admin' ? 'admin' : 'client';
-          const hydrated: ServerAccountRecord = {
+          profile = upsertAccount({
             id: `user_sb_${sha256Hex(sb.payload.uid).slice(0, 12)}`,
             supabaseUid: sb.payload.uid,
             name: remoteProfile.display_name || sb.payload.name || 'Utilisateur',
@@ -1073,36 +871,27 @@ export async function attachAuthContext(req: Request, _res: Response, next: Next
             createdAt: remoteProfile.created_at || nowIso,
             updatedAt: remoteProfile.updated_at || nowIso,
             lastActiveAt: nowIso,
-          };
-          profile = isServerlessRuntime() ? hydrated : upsertAccount(hydrated);
+          });
         }
       }
-      if (profile && profile.status === 'active') {
-        const blocked =
-          isEntityBlocked('user', profile.id) ||
-          (await isEntityBlockedInSupabase('user', [profile.id, profile.email, sb.payload.uid]));
-        if (!blocked) {
-          const effectiveRole: 'client' | 'admin' =
-            profile.role === 'admin' || sb.payload.appRole === 'admin' ? 'admin' : 'client';
-          req.authCtx = {
-            userId: profile.id,
-            email: profile.email,
-            name: profile.name,
-            role: effectiveRole,
-            authProvider: 'supabase',
-            authSource: source,
-            emailVerified: sb.payload.emailVerified,
-            account: profile,
-            rawToken: token,
-          };
-        }
+      if (profile && profile.status === 'active' && !isEntityBlocked('user', profile.id)) {
+        const effectiveRole: 'client' | 'admin' =
+          profile.role === 'admin' || sb.payload.appRole === 'admin' ? 'admin' : 'client';
+        req.authCtx = {
+          userId: profile.id,
+          email: profile.email,
+          name: profile.name,
+          role: effectiveRole,
+          authProvider: 'supabase',
+          authSource: source,
+          emailVerified: sb.payload.emailVerified,
+          account: profile,
+          rawToken: token,
+        };
       } else if (!profile && sb.payload.emailVerified) {
         const effectiveRole: 'client' | 'admin' =
           sb.payload.appRole === 'admin' ? 'admin' : 'client';
-        const blocked =
-          isEntityBlocked('user', sb.payload.uid) ||
-          (await isEntityBlockedInSupabase('user', [sb.payload.uid, sb.payload.email || '']));
-        if (!blocked) {
+        if (!isEntityBlocked('user', sb.payload.uid)) {
           req.authCtx = {
             userId: sb.payload.uid,
             email: sb.payload.email || '',

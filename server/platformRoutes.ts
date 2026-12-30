@@ -58,7 +58,6 @@ import {
   apiCorsAndOriginMiddleware,
   attachAuthContext,
   createRateLimiter,
-  csrfProtectionMiddleware,
   getClientIp,
   parseTrustProxySetting,
   rejectDangerousJsonKeys,
@@ -1174,9 +1173,6 @@ export function registerPlatformApp(
 
   // Attach verified server-side authentication context
   app.use(attachAuthContext);
-
-  // Global CSRF guard on mutating /api/* routes (exempts Bearer-token internal worker callbacks)
-  app.use('/api', csrfProtectionMiddleware);
 
   // Endpoint-level sliding window rate limiters
   const generalApiLimiter = createRateLimiter({

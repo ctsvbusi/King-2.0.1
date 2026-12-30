@@ -633,31 +633,17 @@ export function usePlatformStore() {
 
       const activeUser = applyServerAuthenticatedUser(serverRes.data.user);
 
-      // Hydrate browser Supabase Auth client from server-issued session tokens (avoids a second login round-trip on Vercel)
-      const sbSession = serverRes.data.supabaseSession;
-      if (sbSession?.accessToken && sbSession?.refreshToken) {
-        exchangingTokenRef.current = sbSession.accessToken;
-        suppressAutoExchangeRef.current = true;
-        try {
-          await setSupabaseSessionTokens({
-            accessToken: sbSession.accessToken,
-            refreshToken: sbSession.refreshToken,
-          });
-        } finally {
+      // Best-effort silent hydration of the browser Supabase Auth client for future password updates
+      suppressAutoExchangeRef.current = true;
+      void signInWithSupabaseEmail(normalized, input.password)
+        .then((sbRes) => {
+          if (sbRes.ok) {
+            exchangingTokenRef.current = sbRes.accessToken;
+          }
+        })
+        .finally(() => {
           suppressAutoExchangeRef.current = false;
-        }
-      } else {
-        suppressAutoExchangeRef.current = true;
-        void signInWithSupabaseEmail(normalized, input.password)
-          .then((sbRes) => {
-            if (sbRes.ok) {
-              exchangingTokenRef.current = sbRes.accessToken;
-            }
-          })
-          .finally(() => {
-            suppressAutoExchangeRef.current = false;
-          });
-      }
+        });
 
       return { ok: true, data: activeUser };
     },

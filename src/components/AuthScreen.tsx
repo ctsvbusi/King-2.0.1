@@ -1264,8 +1264,8 @@ export function AuthScreen({
               </form>
               )}
 
-              {/* Optional Server Demo Access (strictly disabled in production) */}
-              {mode === 'login' && !import.meta.env.PROD && authStatus?.demoAuthEnabled && onDemoLogin && (
+              {/* Optional Server Demo Access */}
+              {mode === 'login' && authStatus?.demoAuthEnabled && onDemoLogin && (
                 <div className="space-y-3 pt-1">
                   <div className="flex items-center gap-3">
                     <span className="flex-1 h-px bg-white/14" />
